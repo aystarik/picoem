@@ -320,6 +320,40 @@ impl UartRegs {
         self.tx_capture_dropped
     }
 
+    /// Patch (testbench): deliver host bytes to the RX FIFO, as if they arrived
+    /// on the RX pin.
+    ///
+    /// Upstream had no way to feed a UART from outside: `rx_fifo` was private and
+    /// only loopback ever pushed into it, so firmware that reads stdin could never
+    /// be exercised. Returns the number of bytes actually accepted; the rest are
+    /// rejected when the FIFO is full, which is what the hardware does.
+    pub fn feed_rx(&mut self, bytes: &[u8]) -> usize {
+        let cap = if self.fifos_enabled() {
+            UART_FIFO_DEPTH
+        } else {
+            1
+        };
+        let mut taken = 0;
+        for &b in bytes {
+            if self.rx_fifo.len() >= cap {
+                break;
+            }
+            self.rx_fifo.push_back(b);
+            taken += 1;
+        }
+        taken
+    }
+
+    /// Patch (testbench): free space in the RX FIFO.
+    pub fn rx_free(&self) -> usize {
+        let cap = if self.fifos_enabled() {
+            UART_FIFO_DEPTH
+        } else {
+            1
+        };
+        cap.saturating_sub(self.rx_fifo.len())
+    }
+
     /// Translate `UARTIFLS.TXIFLSEL` (bits [2:0]) into the "drain below"
     /// fill threshold.
     fn tx_fill_threshold(&self) -> usize {
