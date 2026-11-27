@@ -248,6 +248,64 @@ impl PioBlock {
         v
     }
 
+    /// Live `FDEBUG` stall bits, derived from each SM's current stall state.
+    ///
+    /// RP2350 §11.6.4: `RXSTALL` for SM0-3 is bits 24-27, `TXSTALL` bits 28-31.
+    /// `TXSTALL` is set while an SM is stalled on a blocking `PULL` with an empty
+    /// TX FIFO; `RXSTALL` while stalled on a blocking `PUSH` with a full RX FIFO.
+    ///
+    /// These are hardware status, not latches: they clear when the SM unstalls.
+    /// Firmware also writes `FDEBUG` directly (W1C), which is why the read path
+    /// ORs this with the stored register rather than replacing it.
+    /// Diagnostic (testbench): expose SM0's stall state.
+    /// Diagnostic (testbench): SM0's ISR value.
+    pub fn debug_isr(&self) -> u32 {
+        self.sm[0].isr_value()
+    }
+
+    /// Diagnostic (testbench): one instruction-memory word.
+    pub fn instr_word_at(&self, i: usize) -> u16 {
+        self.instr_mem.get(i).copied().unwrap_or(0)
+    }
+
+    pub fn debug_sm0_stall(&self) -> (bool, u8) {
+        let sm = &self.sm[0];
+        (sm.stalled, match sm.stall_kind {
+            crate::pio::sm::StallKind::None => 0,
+            crate::pio::sm::StallKind::Pull => 1,
+            crate::pio::sm::StallKind::Push => 2,
+            crate::pio::sm::StallKind::WaitGpio { .. } => 3,
+            crate::pio::sm::StallKind::WaitPin { .. } => 4,
+            crate::pio::sm::StallKind::WaitIrq { .. } => 5,
+            crate::pio::sm::StallKind::IrqWait { .. } => 6,
+        })
+    }
+
+    fn hardware_stall_bits(&self) -> u32 {
+        // Field positions from pico-sdk `pio.h`:
+        //   PIO_FDEBUG_TXSTALL_LSB = 24   (TXSTALL0-3 at bits 24..27)
+        //   PIO_FDEBUG_RXSTALL_LSB =  0   (RXSTALL0-3 at bits  0..3)
+        //
+        // My first version of this had them swapped and shifted by four (TX at
+        // 28, RX at 24). That was invisible while the stall bits never mattered,
+        // but `pio_i2c_wait_idle` clears the bit at `24 + sm` and then polls it:
+        // with the wrong mapping it cleared nothing, and the poll read a bit that
+        // nothing ever set, so the wait could never be satisfied.
+        let mut v = 0u32;
+        for i in 0..4u32 {
+            let sm = &self.sm[i as usize];
+            if !sm.stalled {
+                continue;
+            }
+            match sm.stall_kind {
+                crate::pio::sm::StallKind::Pull => v |= 1 << (24 + i),
+                crate::pio::sm::StallKind::Push => v |= 1 << i,
+                _ => {}
+            }
+        }
+        v
+    }
+
     /// Effective interrupt status for NVIC line 0 (RP2040 layout):
     /// `(INTR_rp2040 & INTE) | INTF`.
     #[inline]
@@ -593,7 +651,7 @@ impl PioBlock {
                 val
             }
             0x004 => self.fstat(),
-            0x008 => self.fdebug,
+            0x008 => self.fdebug | self.hardware_stall_bits(),
             0x00C => self.flevel(),
             // TXF0-3: write-only, reads return 0
             0x010..=0x01C => 0,
