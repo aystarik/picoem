@@ -700,16 +700,29 @@ impl CortexM33 {
         };
 
         bus.set_burst_mode(true);
+
+        // Patch (testbench): an exception return must observe the *completed*
+        // writeback. Real hardware updates Rn before the branch that an
+        // `LDM ... {..., pc}` with a valid EXC_RETURN performs, so SP points at the
+        // exception frame when it is popped.
+        //
+        // Returning from inside the loop skipped the writeback, leaving SP at the
+        // pre-pop value; `exit_exception` then read the frame from the wrong
+        // address and resumed with a garbage PC (observed: PC became the `sl` slot
+        // value 0x10003552 and IPSR read 357). That corrupted every interrupt
+        // return taken from a 9-register epilogue such as
+        // `ldmia.w sp!, {r4-r11, pc}`.
+        let mut exc_return: Option<u32> = None;
         for i in 0..16 {
             if reglist & (1 << i) != 0 {
                 if load {
                     let val = self.bus_read32(addr, bus);
                     if i == 15 {
                         if Self::is_exc_return(val) {
-                            bus.set_burst_mode(false);
-                            return self.exit_exception(val, bus);
+                            exc_return = Some(val);
+                        } else {
+                            self.regs.set_pc(val & !1);
                         }
-                        self.regs.set_pc(val & !1);
                     } else {
                         self.regs.r[i] = val;
                     }
@@ -728,6 +741,10 @@ impl CortexM33 {
                 0b10 => self.regs.r[rn].wrapping_sub(count * 4), // DB: Rn - 4*count
                 _ => unreachable!(),
             };
+        }
+
+        if let Some(val) = exc_return {
+            return self.exit_exception(val, bus);
         }
 
         // Cost: 1 + N, plus 3 extra if PC was loaded
