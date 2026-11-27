@@ -1213,10 +1213,25 @@ impl Emulator {
         // Gather the OVER fields for the low 32 pins once.
         let mut oe_over = [0u32; 32];
         let mut out_over = [0u32; 32];
+        // Patch (testbench): which PIO block, if any, owns each pin.
+        //
+        // `FUNCSEL` is 6 + PIO index (pico-sdk `gpio.h`: `GPIO_FUNC_PIO0 +
+        // PIO_NUM(pio)`), so 6 = PIO0, 7 = PIO1, 8 = PIO2. 0..=5 mean the pin is
+        // not routed to a PIO block at all.
+        //
+        // Without this a block with a single enabled machine claims EVERY pin
+        // whose `pad_oe` bit is 0, because under `OEOVER=invert` a 0 reads as
+        // "output enabled, value 0". So enabling one extra machine on any block
+        // drags unrelated pins low and fights whatever is really driving them.
+        let mut pin_pio = [None::<usize>; 32];
         for pin in 0..32usize {
             let ctrl = self.bus.io_bank0.ctrl_word(pin);
             oe_over[pin] = (ctrl >> 14) & FIELD_MASK;
             out_over[pin] = (ctrl >> 12) & FIELD_MASK;
+            let funcsel = ctrl & 0x1F;
+            if (6..=8).contains(&funcsel) {
+                pin_pio[pin] = Some((funcsel - 6) as usize);
+            }
         }
 
         let mut out_lo = self.bus.sio.gpio_out & self.bus.sio.gpio_oe;
@@ -1230,7 +1245,7 @@ impl Emulator {
             }
         }
         let mut out_hi = 0u32;
-        for pio in &self.bus.pio {
+        for (block, pio) in self.bus.pio.iter().enumerate() {
             // Patch (testbench): a block with every SM disabled drives nothing.
             // This guard must come before the OVER fields: `pad_oe` is 0 there,
             // and under OEOVER=invert a 0 inverts into "output enabled, value 0",
@@ -1242,6 +1257,10 @@ impl Emulator {
             let (mut pio_oe_lo, pio_oe_hi) = pio.local_to_physical_pins(pio.pad_oe);
             let mut pio_out = pio_out_lo;
             for pin in 0..32usize {
+                // Patch (testbench): only the block the pin is routed to drives it.
+                if pin_pio[pin] != Some(block) {
+                    continue;
+                }
                 let bit = 1u32 << pin;
                 let oe_direct = pio_oe_lo & bit != 0;
                 let oe = apply_over(oe_direct, oe_over[pin]);
