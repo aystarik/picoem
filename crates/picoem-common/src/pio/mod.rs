@@ -517,8 +517,14 @@ impl PioBlock {
 
                 let side_pindir = (sm.execctrl >> 29) & 1 != 0;
                 if side_pindir {
-                    // Side-set controls pin directions
-                    oe = (oe & !positioned_mask) | (sm.sideset_dirs & positioned_mask);
+                    // Side-set controls pin directions.
+                    // Only overlay once the SM has actually executed a side-set.
+                    // Before that, `sideset_dirs` is 0, and overlaying that under
+                    // OEOVER=invert reads as "output enabled, value 0" and drives
+                    // the pin low before the program has run a single instruction.
+                    if sm.sideset_applied {
+                        oe = (oe & !positioned_mask) | (sm.sideset_dirs & positioned_mask);
+                    }
                 } else {
                     // Side-set controls pin values (normal mode). Per RP2350
                     // §11.3.2.3, value-drive side-set does NOT contribute to
