@@ -333,7 +333,9 @@ pub struct Bus {
     /// PWM — 12-slice block at `0x4005_0000`.
     pub(crate) pwm: PwmRegs,
     /// IO_BANK0 plain-storage GPIO control (HLD V5 §5.8).
-    pub(crate) io_bank0: IoBank0Regs,
+    /// Patch (testbench): public so the harness can honour OUTOVER/OEOVER when
+    /// deciding what the chip drives on a pad.
+    pub io_bank0: IoBank0Regs,
     /// PADS_BANK0 plain-storage pad drive/pull control.
     pub(crate) pads_bank0: PadsBank0Regs,
     /// DMA controller — 16 channels (HLD V5 §5.6, Phase 3).

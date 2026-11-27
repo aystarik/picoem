@@ -147,6 +147,15 @@ impl IoBank0Regs {
         (self.intr[group] | self.dormant_wake_intf[group]) & self.dormant_wake_inte[group]
     }
 
+    /// Patch (testbench): the stored `GPIOn_CTRL` word for one pin.
+    ///
+    /// `OUTOVER`/`OEOVER`/`INOVER`/`IRQOVER` live in this word, so the pad merge
+    /// needs it to honour `GPIO_OVERRIDE_INVERT`. Upstream stored the word
+    /// faithfully but never consulted it.
+    pub fn ctrl_word(&self, gpio: usize) -> u32 {
+        self.ctrl.get(gpio).copied().unwrap_or(0)
+    }
+
     pub fn read32(&mut self, offset: u32) -> u32 {
         if let Some((gpio, field)) = Self::decode_gpio_offset(offset) {
             return match field {

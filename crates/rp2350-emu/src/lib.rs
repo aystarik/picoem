@@ -1184,12 +1184,66 @@ impl Emulator {
     /// otherwise be recomputed every tick. Mask-clear bits reflect whatever
     /// SIO/PIO produced; mask-set bits reflect `gpio_external_in`.
     pub(crate) fn update_gpio(&mut self) {
+        // Patch (testbench): apply GPIOn_CTRL's OUTOVER/OEOVER fields.
+        //
+        // Upstream composed `pad_out & pad_oe` directly and never looked at
+        // IO_BANK0, so `GPIO_OVERRIDE_INVERT` did nothing. pico-examples'
+        // `i2c_program_init` sets OEOVER=invert on SDA and SCL to turn PIO's
+        // push-pull drive into open-drain: with the override, PIO driving OE=1
+        // *releases* the line and OE=0 pulls it low. Without it the sense is
+        // exactly backwards and the bus is held low forever.
+        //
+        // Field positions per pico-sdk `io_bank0.h`:
+        //   OUTOVER bits 13:12   OEOVER bits 15:14   INOVER bits 17:16
+        //   IRQOVER bits 29:28
+        // Values: 0=direct, 1=invert, 2=set (high), 3=clear (low).
+        const FIELD_MASK: u32 = 0x3;
+
+        /// Apply one OVER field to a bit.
+        #[inline]
+        fn apply_over(direct: bool, field: u32) -> bool {
+            match field & FIELD_MASK {
+                0 => direct,     // direct
+                1 => !direct,    // invert
+                2 => true,       // set
+                _ => false,      // clear
+            }
+        }
+
+        // Gather the OVER fields for the low 32 pins once.
+        let mut oe_over = [0u32; 32];
+        let mut out_over = [0u32; 32];
+        for pin in 0..32usize {
+            let ctrl = self.bus.io_bank0.ctrl_word(pin);
+            oe_over[pin] = (ctrl >> 14) & FIELD_MASK;
+            out_over[pin] = (ctrl >> 12) & FIELD_MASK;
+        }
+
         let mut out_lo = self.bus.sio.gpio_out & self.bus.sio.gpio_oe;
+        // Apply OUTOVER to the SIO contribution as well.
+        for pin in 0..32usize {
+            let bit = 1u32 << pin;
+            if self.bus.sio.gpio_oe & bit != 0 {
+                let dir = self.bus.sio.gpio_out & bit != 0;
+                let want = apply_over(dir, out_over[pin]);
+                out_lo = if want { out_lo | bit } else { out_lo & !bit };
+            }
+        }
         let mut out_hi = 0u32;
         for pio in &self.bus.pio {
             let (pio_out_lo, pio_out_hi) = pio.local_to_physical_pins(pio.pad_out);
-            let (pio_oe_lo, pio_oe_hi) = pio.local_to_physical_pins(pio.pad_oe);
-            out_lo = (out_lo & !pio_oe_lo) | (pio_out_lo & pio_oe_lo);
+            let (mut pio_oe_lo, pio_oe_hi) = pio.local_to_physical_pins(pio.pad_oe);
+            let mut pio_out = pio_out_lo;
+            for pin in 0..32usize {
+                let bit = 1u32 << pin;
+                let oe_direct = pio_oe_lo & bit != 0;
+                let oe = apply_over(oe_direct, oe_over[pin]);
+                pio_oe_lo = if oe { pio_oe_lo | bit } else { pio_oe_lo & !bit };
+                let dir = pio_out_lo & bit != 0;
+                let want = apply_over(dir, out_over[pin]);
+                pio_out = if want { pio_out | bit } else { pio_out & !bit };
+            }
+            out_lo = (out_lo & !pio_oe_lo) | (pio_out & pio_oe_lo);
             out_hi = (out_hi & !pio_oe_hi) | (pio_out_hi & pio_oe_hi);
         }
         let ext_mask = self.bus.gpio_external_mask;
