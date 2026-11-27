@@ -1231,6 +1231,13 @@ impl Emulator {
         }
         let mut out_hi = 0u32;
         for pio in &self.bus.pio {
+            // Patch (testbench): a block with every SM disabled drives nothing.
+            // This guard must come before the OVER fields: `pad_oe` is 0 there,
+            // and under OEOVER=invert a 0 inverts into "output enabled, value 0",
+            // so the idle block claims every pin on the chip and holds it low.
+            if !pio.any_sm_enabled() {
+                continue;
+            }
             let (pio_out_lo, pio_out_hi) = pio.local_to_physical_pins(pio.pad_out);
             let (mut pio_oe_lo, pio_oe_hi) = pio.local_to_physical_pins(pio.pad_oe);
             let mut pio_out = pio_out_lo;
