@@ -87,6 +87,9 @@ pub const UARTPCELLID3: u32 = 0xFFC;
 // --- UARTCR bits ------------------------------------------------------
 const UARTCR_UARTEN: u32 = 1 << 0;
 const UARTCR_LBE: u32 = 1 << 7;
+/// Patch (testbench): how many transmitted bytes to retain before dropping.
+/// 64 KiB is far more than any test needs and bounds a runaway printf.
+const TX_CAPTURE_LIMIT: usize = 64 * 1024;
 const UARTCR_TXE: u32 = 1 << 8;
 const UARTCR_RXE: u32 = 1 << 9;
 
@@ -162,6 +165,19 @@ pub struct UartRegs {
     dreq_tx: u8,
     /// DREQ index for RX FIFO not-empty.
     dreq_rx: u8,
+    /// Patch (testbench): bytes actually transmitted on TX.
+    ///
+    /// Upstream popped the byte off the FIFO and dropped it, so firmware output
+    /// was unobservable -- there was no way to read what a program printed other
+    /// than enabling loopback and reading it back through RX, which is not what
+    /// the hardware does. This records the byte at the point the shift register
+    /// would have serialised it.
+    ///
+    /// Bounded so a firmware stuck in a printf loop cannot exhaust memory; the
+    /// count of dropped bytes is tracked separately so truncation is visible
+    /// rather than silent.
+    tx_captured: Vec<u8>,
+    tx_capture_dropped: u64,
 }
 
 impl UartRegs {
@@ -187,6 +203,8 @@ impl UartRegs {
             nvic_irq,
             dreq_tx,
             dreq_rx,
+            tx_captured: Vec::new(),
+            tx_capture_dropped: 0,
         }
     }
 
@@ -281,6 +299,25 @@ impl UartRegs {
             fr |= UARTFR_RXFF;
         }
         fr
+    }
+
+    /// Patch (testbench): every byte transmitted on TX so far, in order.
+    ///
+    /// This is the UART's output pin, captured at the point the hardware would
+    /// shift it out. Reading does not consume it: call
+    /// [`Self::take_tx_captured`] to drain instead.
+    pub fn tx_captured(&self) -> &[u8] {
+        &self.tx_captured
+    }
+
+    /// Patch (testbench): drain the captured TX output.
+    pub fn take_tx_captured(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.tx_captured)
+    }
+
+    /// Patch (testbench): transmitted bytes dropped after hitting the limit.
+    pub fn tx_capture_dropped(&self) -> u64 {
+        self.tx_capture_dropped
     }
 
     /// Translate `UARTIFLS.TXIFLSEL` (bits [2:0]) into the "drain below"
@@ -503,6 +540,13 @@ impl UartRegs {
         while self.tx_cycle_accum >= sysclks_per_byte && !self.tx_fifo.is_empty() {
             self.tx_cycle_accum -= sysclks_per_byte;
             let byte = self.tx_fifo.pop_front().unwrap();
+            // Patch (testbench): a byte leaving the FIFO is what the shift register
+            // would transmit, so record it here.
+            if self.tx_captured.len() < TX_CAPTURE_LIMIT {
+                self.tx_captured.push(byte);
+            } else {
+                self.tx_capture_dropped += 1;
+            }
             if loopback && self.rx_fifo.len() < rx_cap {
                 self.rx_fifo.push_back(byte);
             }
