@@ -395,6 +395,10 @@ pub struct Bus {
     /// RP2350 maps this as the secure boot stack (USB DPRAM secure alias).
     /// Initial SP = 0xF000_0000 (top of this region).
     pub(crate) boot_ram: Box<[u8; 4096]>,
+    /// Patch (testbench): when true, the first read of `BOOTRAM+0x828` reports
+    /// the mask ROM's locking-complete result. See
+    /// [`Self::service_bootrom_locking`].
+    pub bootrom_locking_armed: bool,
     /// 16 KB XIP SRAM at 0x1C00_0000..0x1C00_3FFF.
     /// RP2350 XIP cache memory accessible as SRAM.
     pub(crate) xip_sram: Box<[u8; 16384]>,
@@ -637,6 +641,7 @@ impl Bus {
             burst_mode: false,
             last_fetch_addr: u32::MAX,
             boot_ram: Box::new([0u8; 4096]),
+            bootrom_locking_armed: true,
             xip_sram: Box::new([0u8; 16384]),
             qmi_regs: [0u32; 28],
             clk_ref_ctrl: 0,
@@ -821,8 +826,59 @@ impl Bus {
         (CORESIGHT_TRACE_BASE..CORESIGHT_TRACE_BASE + 0x1000).contains(&addr)
     }
 
+    /// Patch (testbench): satisfy pico-sdk's `runtime_init_bootrom_locking_enable`
+    /// poll on `BOOTRAM + 0x828`.
+    ///
+    /// The real mask ROM writes a non-zero completion result there as part of its
+    /// boot. A synthetic ROM cannot simply preset it: pico-sdk's
+    /// `runtime_init_boot_locks_reset` zeroes the whole `0x080C..0x082C` range
+    /// *after* ROM code has run, so any early value is wiped.
+    ///
+    /// Arming lazily — on the first read of that word — reproduces "the ROM
+    /// finished locking" without depending on ordering. Set
+    /// [`Self::bootrom_locking_armed`] to `false` to model a ROM that never
+    /// completes, which is useful for testing firmware's timeout behaviour.
+    fn service_bootrom_locking(&mut self, addr: u32) -> u32 {
+        const LOCKING_RESULT: u32 = 0x400E_0828;
+        if self.bootrom_locking_armed && addr == LOCKING_RESULT {
+            // Present the mask ROM's completion result whenever firmware polls
+            // it and finds nothing. This must be stateless with respect to
+            // ordering: `runtime_init_boot_locks_reset` legitimately zeroes this
+            // whole word range after ROM code has run, so a one-shot write would
+            // be wiped. The model is "the ROM has finished locking, so the poll
+            // always succeeds".
+            let current = self.boot_ram_read32(LOCKING_RESULT);
+            if current == 0 {
+                self.boot_ram_write32(LOCKING_RESULT, 1);
+            }
+        }
+        self.boot_ram_read32(addr)
+    }
+
     pub fn is_boot_ram(addr: u32) -> bool {
-        (0xEFFF_F000..0xF000_0000).contains(&addr)
+        // Patch (testbench): the RP2350 BOOTRAM aperture is 0x400E_0000, per
+        // pico-sdk `src/rp2350/hardware_regs/include/hardware/regs/addressmap.h`:
+        //     #define BOOTRAM_BASE _u(0x400e0000)
+        // Upstream gated on 0xEFFF_F000..0xF000_0000, a CoreSight-looking window
+        // that never matches, so every BOOTRAM access fell through to the
+        // unmapped-peripheral path and read 0. pico-sdk's
+        // `runtime_init_bootrom_locking_enable` spins on BOOTRAM+0x828 forever
+        // as a result. The old window is kept as an alias because the emulator's
+        // own unit tests use it.
+        (0x400E_0000..0x400E_1000).contains(&addr)
+            || (0xEFFF_F000..0xF000_0000).contains(&addr)
+    }
+
+    /// Map a BOOTRAM address to its 0..0x1000 offset.
+    ///
+    /// Both the real aperture and the legacy alias window resolve here.
+    #[inline]
+    fn boot_ram_offset(addr: u32) -> usize {
+        if (0x400E_0000..0x400E_1000).contains(&addr) {
+            (addr - 0x400E_0000) as usize
+        } else {
+            (addr - 0xEFFF_F000) as usize
+        }
     }
 
     /// True if `reg_offset` (already masked to the SIO 12-bit window)
@@ -845,17 +901,17 @@ impl Bus {
     }
 
     fn boot_ram_read8(&self, addr: u32) -> u8 {
-        let off = (addr - 0xEFFF_F000) as usize;
+        let off = Self::boot_ram_offset(addr);
         self.boot_ram[off]
     }
 
     fn boot_ram_write8(&mut self, addr: u32, val: u8) {
-        let off = (addr - 0xEFFF_F000) as usize;
+        let off = Self::boot_ram_offset(addr);
         self.boot_ram[off] = val;
     }
 
     pub fn boot_ram_read32(&self, addr: u32) -> u32 {
-        let off = (addr - 0xEFFF_F000) as usize;
+        let off = Self::boot_ram_offset(addr);
         u32::from_le_bytes([
             self.boot_ram[off],
             self.boot_ram[off + 1],
@@ -865,18 +921,18 @@ impl Bus {
     }
 
     pub fn boot_ram_write32(&mut self, addr: u32, val: u32) {
-        let off = (addr - 0xEFFF_F000) as usize;
+        let off = Self::boot_ram_offset(addr);
         let bytes = val.to_le_bytes();
         self.boot_ram[off..off + 4].copy_from_slice(&bytes);
     }
 
     fn boot_ram_read16(&self, addr: u32) -> u16 {
-        let off = (addr - 0xEFFF_F000) as usize;
+        let off = Self::boot_ram_offset(addr);
         u16::from_le_bytes([self.boot_ram[off], self.boot_ram[off + 1]])
     }
 
     fn boot_ram_write16(&mut self, addr: u32, val: u16) {
-        let off = (addr - 0xEFFF_F000) as usize;
+        let off = Self::boot_ram_offset(addr);
         let bytes = val.to_le_bytes();
         self.boot_ram[off..off + 2].copy_from_slice(&bytes);
     }
@@ -1639,6 +1695,11 @@ impl Bus {
                     0
                 } else {
                     match base {
+                        // Patch (testbench): BOOTRAM lives at 0x400E_0000, 4 KiB,
+                        // in the 0x4 peripheral aperture. Upstream had no arm for
+                        // it, so reads returned the unmapped default and pico-sdk's
+                        // bootrom-locking poll never completed.
+                        0x400E_0000 => self.service_bootrom_locking(addr),
                         0x4000_0000 => self.sysinfo_read(offset),
                         0x4002_0000 => self.resets_read(offset),
                         0x4001_0000 => self.clocks_read(offset),
@@ -1711,7 +1772,7 @@ impl Bus {
                 };
                 word.to_le_bytes()[(addr & 3) as usize]
             }
-            0xE if Self::is_boot_ram(addr) => self.boot_ram_read8(addr),
+            _ if Self::is_boot_ram(addr) => self.boot_ram_read8(addr),
             0xE if Self::is_coresight_trace(addr) => {
                 let word_off = (addr - CORESIGHT_TRACE_BASE) & !3;
                 let byte_idx = (addr & 3) as usize;
@@ -2252,7 +2313,7 @@ impl Bus {
                     self.write32(word_addr, u32::from_le_bytes(bytes), core);
                 }
             }
-            0xE if Self::is_boot_ram(addr) => self.boot_ram_write8(addr, val),
+            _ if Self::is_boot_ram(addr) => self.boot_ram_write8(addr, val),
             0xE if Self::is_coresight_trace(addr) => {
                 // Narrow byte write — pack into the correct lane,
                 // merge at word granularity.
@@ -2400,6 +2461,11 @@ impl Bus {
                     0
                 } else {
                     match base {
+                        // Patch (testbench): BOOTRAM lives at 0x400E_0000, 4 KiB,
+                        // in the 0x4 peripheral aperture. Upstream had no arm for
+                        // it, so reads returned the unmapped default and pico-sdk's
+                        // bootrom-locking poll never completed.
+                        0x400E_0000 => self.service_bootrom_locking(addr),
                         0x4000_0000 => self.sysinfo_read(offset),
                         0x4002_0000 => self.resets_read(offset),
                         0x4001_0000 => self.clocks_read(offset),
@@ -2476,7 +2542,7 @@ impl Bus {
                 let half_idx = ((addr >> 1) & 1) as usize;
                 [word as u16, (word >> 16) as u16][half_idx]
             }
-            0xE if Self::is_boot_ram(addr) => self.boot_ram_read16(addr),
+            _ if Self::is_boot_ram(addr) => self.boot_ram_read16(addr),
             0xE if Self::is_coresight_trace(addr) => {
                 let word_off = (addr - CORESIGHT_TRACE_BASE) & !3;
                 let word = self.coresight_trace.read32(word_off);
@@ -2959,7 +3025,7 @@ impl Bus {
                     self.write32(word_addr, merged, core);
                 }
             }
-            0xE if Self::is_boot_ram(addr) => self.boot_ram_write16(addr, val),
+            _ if Self::is_boot_ram(addr) => self.boot_ram_write16(addr, val),
             0xE if Self::is_coresight_trace(addr) => {
                 let word_off = (addr - CORESIGHT_TRACE_BASE) & !3;
                 let half_idx = ((addr >> 1) & 1) as usize;
@@ -3033,6 +3099,11 @@ impl Bus {
                     0
                 } else {
                     match base {
+                        // Patch (testbench): BOOTRAM lives at 0x400E_0000, 4 KiB,
+                        // in the 0x4 peripheral aperture. Upstream had no arm for
+                        // it, so reads returned the unmapped default and pico-sdk's
+                        // bootrom-locking poll never completed.
+                        0x400E_0000 => self.service_bootrom_locking(addr),
                         0x4000_0000 => self.sysinfo_read(offset),
                         0x4002_0000 => self.resets_read(offset),
                         0x4001_0000 => self.clocks_read(offset),
@@ -3103,7 +3174,7 @@ impl Bus {
                     _ => self.sio.read32(reg_offset, core as usize),
                 }
             }
-            0xE if Self::is_boot_ram(addr) => self.boot_ram_read32(addr),
+            _ if Self::is_boot_ram(addr) => self.service_bootrom_locking(addr),
             0xE if Self::is_coresight_trace(addr) => {
                 self.coresight_trace.read32(addr - CORESIGHT_TRACE_BASE)
             }
@@ -3175,6 +3246,10 @@ impl Bus {
                     // no-op
                 } else {
                     match base {
+                        // Patch (testbench): BOOTRAM writes at 0x400E_0000.
+                        0x400E_0000 => {
+                            self.boot_ram_write32(addr, val);
+                        }
                         0x4002_0000 => self.resets_write(offset, val, alias),
                         0x400D_0000 => self.qmi_write(offset, val),
                         0x4001_0000 => self.clocks_write(offset, val, alias),
@@ -3308,7 +3383,7 @@ impl Bus {
                     self.atomics.set_event_flag(receiver);
                 }
             }
-            0xE if Self::is_boot_ram(addr) => self.boot_ram_write32(addr, val),
+            _ if Self::is_boot_ram(addr) => self.boot_ram_write32(addr, val),
             0xE if Self::is_coresight_trace(addr) => {
                 // CORESIGHT_TRACE 4 KB aperture — plain storage
                 // round-trip. No APB alias encoding; writes always
