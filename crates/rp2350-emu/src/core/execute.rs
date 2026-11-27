@@ -784,9 +784,25 @@ impl CortexM33 {
             }
             0b0110 => {
                 // CPS: CPSIE/CPSID — affects PRIMASK/FAULTMASK
+                // Patch (testbench): CPS bit layout was off by one.
+                //
+                // Verified against `arm-none-eabi-as`:
+                //   0xB672 CPSID i  -> PRIMASK = 1
+                //   0xB671 CPSID f  -> FAULTMASK = 1
+                //   0xB673 CPSID if -> both
+                //   0xB662 CPSIE i  -> PRIMASK = 0
+                // Bit 1 is I (PRIMASK), bit 0 is F (FAULTMASK), bit 4 selects
+                // disable/enable. These are separate special-purpose registers,
+                // not xPSR bits.
+                //
+                // The previous decode read bit 0 as I and bit 1 as F, so
+                // `cpsid i` set FAULTMASK and left PRIMASK clear. FAULTMASK makes
+                // `execution_priority()` return -1 and masks every interrupt, which
+                // is why the SDK's `hello_gpio_irq` never entered its callback with
+                // INTR, INTS, ISER and ISPR all reading correct.
                 let im = ((opcode >> 4) & 1) as u32;
-                let affect_i = opcode & (1 << 0) != 0; // bit 0 = I (PRIMASK)
-                let affect_f = opcode & (1 << 1) != 0; // bit 1 = F (FAULTMASK)
+                let affect_i = opcode & (1 << 1) != 0; // bit 1 = I (PRIMASK)
+                let affect_f = opcode & (1 << 0) != 0; // bit 0 = F (FAULTMASK)
                 if affect_i {
                     self.regs.primask = im;
                 }
