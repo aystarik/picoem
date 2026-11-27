@@ -846,6 +846,62 @@ impl CortexM33 {
             self.exclusive_address = Some(addr & !3);
             return 2;
         }
+        // Patch (testbench): ARMv8-M acquire/release variants. pico-sdk emits
+        // LDAEXB/LDAEXH/STLEXB/STLEXH, encoded with hw1[7:4] = 0xC/0xD, not the
+        // 0x4/0x5 of the plain LDREXB/LDREXH/STREXB/STREXH forms. Upstream only
+        // matched the plain forms, so every acquire/release access fell through
+        // to the LDRD/STRD decoder and PC never advanced correctly.
+        //
+        // The emulator is sequential, so acquire/release ordering is already
+        // satisfied by program order.
+        if hw0 & 0xFFF0 == 0xE8D0 && (hw1 >> 4) & 0xFF == 0xFC && hw1 & 0xF == 0xF {
+            // LDAEXB
+            let rn = (hw0 & 0xF) as usize;
+            let rt = ((hw1 >> 12) & 0xF) as usize;
+            let addr = self.regs.r[rn];
+            self.regs.r[rt] = self.bus_read8(addr, bus) as u32;
+            self.exclusive_address = Some(addr & !3);
+            return 2;
+        }
+        if hw0 & 0xFFF0 == 0xE8D0 && (hw1 >> 4) & 0xFF == 0xFD && hw1 & 0xF == 0xF {
+            // LDAEXH
+            let rn = (hw0 & 0xF) as usize;
+            let rt = ((hw1 >> 12) & 0xF) as usize;
+            let addr = self.regs.r[rn];
+            self.regs.r[rt] = self.bus_read16(addr, bus) as u32;
+            self.exclusive_address = Some(addr & !3);
+            return 2;
+        }
+        if hw0 & 0xFFF0 == 0xE8C0 && (hw1 >> 4) & 0xFF == 0xFC {
+            // STLEXB
+            let rn = (hw0 & 0xF) as usize;
+            let rt = ((hw1 >> 12) & 0xF) as usize;
+            let rd = (hw1 & 0xF) as usize;
+            let addr = self.regs.r[rn];
+            if self.exclusive_address == Some(addr & !3) {
+                self.bus_write8(addr, self.regs.r[rt] as u8, bus);
+                self.regs.r[rd] = 0;
+            } else {
+                self.regs.r[rd] = 1;
+            }
+            self.exclusive_address = None;
+            return 2;
+        }
+        if hw0 & 0xFFF0 == 0xE8C0 && (hw1 >> 4) & 0xFF == 0xFD {
+            // STLEXH
+            let rn = (hw0 & 0xF) as usize;
+            let rt = ((hw1 >> 12) & 0xF) as usize;
+            let rd = (hw1 & 0xF) as usize;
+            let addr = self.regs.r[rn];
+            if self.exclusive_address == Some(addr & !3) {
+                self.bus_write16(addr, self.regs.r[rt] as u16, bus);
+                self.regs.r[rd] = 0;
+            } else {
+                self.regs.r[rd] = 1;
+            }
+            self.exclusive_address = None;
+            return 2;
+        }
         if hw0 & 0xFFF0 == 0xE8C0 && (hw1 >> 4) & 0xFF == 0xF4 {
             // STREXB
             let rn = (hw0 & 0xF) as usize;
@@ -875,6 +931,41 @@ impl CortexM33 {
             }
             self.exclusive_address = None;
             return 2;
+        }
+        // Patch (testbench): ARMv8-M plain acquire/release and release stores.
+        //
+        // pico-sdk's mutex_exit ends with `stlb r3,[r2]` (a release STORE, not an
+        // exclusive), and mutex_try_enter uses `ldaexb`. Upstream matched none of
+        // these, so they fell through to the LDRD/STRD decoder -- which reads the
+        // same bit pattern differently -- and the store silently vanished, leaving
+        // every software mutex held forever.
+        //
+        //   stlb r3,[r2] -> e8c2 3f8f     ldab r3,[r2] -> e8d2 3f8f
+        //   stlh r3,[r2] -> e8c2 3f9f     ldah r3,[r2] -> e8d2 3f9f
+        //   stl  r3,[r2] -> e8c2 3faf     lda  r3,[r2] -> e8d2 3faf
+        {
+            let is_store = hw0 & 0xFFF0 == 0xE8C0;
+            let is_load = hw0 & 0xFFF0 == 0xE8D0;
+            let op = (hw1 >> 4) & 0xFF;
+            if (is_store || is_load) && hw1 & 0xF == 0xF && matches!(op, 0xF8..=0xFA) {
+                let rn = (hw0 & 0xF) as usize;
+                let rt = ((hw1 >> 12) & 0xF) as usize;
+                let addr = self.regs.r[rn];
+                if is_store {
+                    match op {
+                        0xF8 => self.bus_write8(addr, self.regs.r[rt] as u8, bus),
+                        0xF9 => self.bus_write16(addr, self.regs.r[rt] as u16, bus),
+                        _ => self.bus_write32(addr, self.regs.r[rt], bus),
+                    }
+                } else {
+                    self.regs.r[rt] = match op {
+                        0xF8 => self.bus_read8(addr, bus) as u32,
+                        0xF9 => self.bus_read16(addr, bus) as u32,
+                        _ => self.bus_read32(addr, bus),
+                    };
+                }
+                return 2;
+            }
         }
         // (Falls through to LDRD/STRD for any other unrecognized pattern)
 
