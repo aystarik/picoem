@@ -523,6 +523,8 @@ impl StateMachine {
 
     /// Advance PC with wrap check.
     fn advance_pc(&mut self) {
+        // Leaving the instruction ends any pending `irq wait` obligation.
+        self.irq_wait_done = None;
         let wrap_top = ((self.execctrl >> 12) & 0x1F) as u8;
         let wrap_bottom = ((self.execctrl >> 7) & 0x1F) as u8;
         if self.pc == wrap_top {
@@ -1076,12 +1078,25 @@ impl StateMachine {
 
         if clear {
             *irq_flags &= !(1 << (irq_num & 7));
+            self.irq_wait_done = None;
         } else {
-            *irq_flags |= 1 << (irq_num & 7);
+            let already_waiting = self.irq_wait_done == Some(irq_num);
+            if !already_waiting {
+                // First execution of this `irq`: raise the flag.
+                *irq_flags |= 1 << (irq_num & 7);
+            }
             if wait {
-                // Stall until the flag is cleared by someone else
-                self.stalled = true;
-                self.stall_kind = StallKind::IrqWait { index: irq_num };
+                if already_waiting && (*irq_flags >> (irq_num & 7)) & 1 == 0 {
+                    // The flag was raised by an earlier execution of this same
+                    // instruction and has since been cleared: the wait is
+                    // satisfied, so the instruction completes and PC advances.
+                    self.irq_wait_done = None;
+                } else {
+                    // Raise (once) and wait for someone else to clear it.
+                    self.irq_wait_done = Some(irq_num);
+                    self.stalled = true;
+                    self.stall_kind = StallKind::IrqWait { index: irq_num };
+                }
             }
         }
     }
