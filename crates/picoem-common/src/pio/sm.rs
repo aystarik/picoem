@@ -40,6 +40,24 @@ pub struct StateMachine {
     pub(crate) enabled: bool,
     pub(crate) last_insn: u16,
     pub(crate) pending_exec: Option<u16>,
+    /// Patch (testbench): a forced-exec instruction that stalled and must be
+    /// re-executed on resume. See the fetch site in `execute_cycle`.
+    pub(crate) stalled_forced: Option<u16>,
+    /// Patch (testbench): the PC of an `irq wait` that has already raised its
+    /// flag and is waiting to be cleared.
+    ///
+    /// Real PIO raises the flag **once** and then only observes it: when the
+    /// flag is cleared the instruction *completes* and PC advances. The
+    /// emulator re-raised on every re-execution, so the flag was re-armed in the
+    /// same cycle anyone cleared it and the wait could never finish.
+    ///
+    /// This must survive the unstall path, which resets `stall_kind`.
+    pub(crate) irq_wait_done: Option<u8>,
+    /// Patch (testbench): whether this SM has executed any side-set yet.
+    ///
+    /// Before the first one, `sideset_dirs` is 0, and merging that over the pad
+    /// OE under OEOVER=invert drives the pin low. See `merge_pin_outputs`.
+    pub(crate) sideset_applied: bool,
     pub(crate) sm_id: u8,
 
     // Stall context (for re-evaluating stall conditions)
@@ -137,6 +155,9 @@ impl StateMachine {
             enabled: false,
             last_insn: 0,
             pending_exec: None,
+            stalled_forced: None,
+            irq_wait_done: None,
+            sideset_applied: false,
             sm_id: 0,
             stall_kind: StallKind::None,
             clkdiv_int: 1,
@@ -454,6 +475,30 @@ impl StateMachine {
                 (*irq_flags >> (index & 7)) & 1 != 0
             }
         }
+    }
+
+    /// Patch (testbench): place a pulled FIFO word in the OSR.
+    ///
+    /// The RP2350 datasheet specifies OUT with `SHIFTDIR=left` takes the N *most
+    /// significant* bits of the OSR. `pull_threshold` says how many bits of the
+    /// word are meaningful, so the word must be **left-justified**: a 16-bit word
+    /// in bits[15:0] has to be loaded as bits[31:16] for the program to read its
+    /// fields in the order it wrote them.
+    ///
+    /// pico-examples' `pio/i2c` depends on this. Its TX word is
+    /// `|15:10 Instr|9 Final|8:1 Data|0 NAK|` and the program starts with
+    /// `out x, 6` to read Instr. Right-aligned, that read yields 0 for every
+    /// word, so the state machine sends address 0x00 forever -- which is exactly
+    /// what was measured (decoded `Address raw: 0`, SDA never toggling).
+    fn load_osr(&mut self, word: u32) {
+        let shift_left = (self.shiftctrl >> 19) & 1 == 0;
+        let threshold = self.pull_threshold() as u32;
+        self.osr = if shift_left && threshold < 32 {
+            word << (32 - threshold)
+        } else {
+            word
+        };
+        self.osr_count = 0;
     }
 
     /// Advance PC with wrap check.
@@ -799,8 +844,7 @@ impl StateMachine {
             let threshold = self.pull_threshold();
             if self.osr_count >= threshold {
                 if let Some(val) = self.tx_fifo.pop() {
-                    self.osr = val;
-                    self.osr_count = 0;
+                    self.load_osr(val);
                 } else {
                     // TX FIFO empty — stall (same as blocking PULL)
                     self.stalled = true;
@@ -921,8 +965,8 @@ impl StateMachine {
             self.osr_count = 0;
             return;
         }
-        self.osr = self.tx_fifo.pop().unwrap();
-        self.osr_count = 0;
+        let word = self.tx_fifo.pop().unwrap();
+        self.load_osr(word);
     }
 
     /// MOV instruction. Returns true if destination is PC (PC was set).
