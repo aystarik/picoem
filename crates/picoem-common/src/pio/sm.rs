@@ -364,8 +364,23 @@ impl StateMachine {
             // now has data), so execution completes normally.
         }
 
-        // Fetch instruction: pending_exec overrides normal fetch
-        let (insn, is_forced) = if let Some(forced) = self.pending_exec.take() {
+        // Fetch instruction: pending_exec overrides normal fetch.
+        //
+        // Patch (testbench): an instruction executed via `out exec` (or
+        // `SMn_INSTR`) can stall — `irq wait` does exactly that, and so does a
+        // blocking PULL. The resume path above re-fetches from `instr_mem[pc]`,
+        // which is the wrong instruction when the stall came from a forced exec:
+        // `pc` never pointed at it and, for a forced exec, is not advancing.
+        // The result was a deadlock — the SM set IRQ0, stalled waiting for
+        // someone to clear it, then on resume re-executed whatever happened to be
+        // at `pc`, losing the forced instruction entirely.
+        //
+        // Keep the forced instruction latched while it is stalled so the resume
+        // re-executes the same one.
+        let forced_pending = self.stalled_forced.take();
+        let (insn, is_forced) = if let Some(forced) = forced_pending {
+            (forced, true)
+        } else if let Some(forced) = self.pending_exec.take() {
             (forced, true)
         } else {
             (instr_mem[self.pc as usize], false)
@@ -407,9 +422,14 @@ impl StateMachine {
             }
         } else {
             // Instruction freshly stalled this cycle (e.g. WAIT with
-            // condition unmet, PULL on empty TX FIFO). Count the cycle
-            // against stall_cycles so the "cycles at PC=0x19 stalled"
-            // counter includes both re-stalls and first-stalls.
+            // condition unmet, PULL on empty TX FIFO). If it was a forced exec,
+            // keep it latched so the resume re-runs the same instruction rather
+            // than fetching from `pc`.
+            if is_forced {
+                self.stalled_forced = Some(insn);
+            }
+            // Count the cycle against stall_cycles so the "cycles at PC=0x19
+            // stalled" counter includes both re-stalls and first-stalls.
             self.stall_cycles = self.stall_cycles.wrapping_add(1);
             if fetched_pc == 0x19 {
                 self.cycles_stalled_at_pc_0x19 = self.cycles_stalled_at_pc_0x19.wrapping_add(1);
