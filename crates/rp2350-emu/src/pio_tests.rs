@@ -15,6 +15,18 @@ use std::sync::atomic::Ordering;
 use crate::bus::Bus;
 use crate::{Config, Emulator, EmulatorBuilder};
 
+/// Route a pin to a PIO block and enable one of that block's state machines.
+///
+/// `update_gpio` only lets a block drive pins whose `GPIOn_CTRL.FUNCSEL` selects
+/// it (6 = PIO0, 7 = PIO1, 8 = PIO2), and only while it has an enabled machine.
+/// Tests that poke `pad_out`/`pad_oe` directly must satisfy both.
+fn route_pin_to_pio(emu: &mut Emulator, block: usize, pin: usize) {
+    let funcsel = 6 + block as u32;
+    let ctrl = 0x4002_8000 + (pin as u32) * 8 + 4;
+    emu.bus.write32(ctrl, funcsel, 0);
+    emu.bus.pio[block].set_sm_enabled(0, true);
+}
+
 #[test]
 fn test_bus_dispatch_pio0() {
     let mut bus = Bus::new();
@@ -119,6 +131,7 @@ fn test_gpio_merge_pio_overrides_sio() {
     emu.bus.sio.gpio_out = 1 << 5;
     emu.bus.sio.gpio_oe = 1 << 5;
     // PIO0 pad_out: pin 5 = 0, pad_oe: pin 5 driven
+    route_pin_to_pio(&mut emu, 0, 5);
     emu.bus.pio[0].pad_oe = 1 << 5;
     emu.bus.pio[0].pad_out = 0; // pin 5 = 0
 
@@ -138,6 +151,7 @@ fn test_gpio_merge_independent_pins() {
     emu.bus.sio.gpio_out = 1 << 10;
     emu.bus.sio.gpio_oe = 1 << 10;
     // PIO0 drives pin 5
+    route_pin_to_pio(&mut emu, 0, 5);
     emu.bus.pio[0].pad_oe = 1 << 5;
     emu.bus.pio[0].pad_out = 1 << 5;
 
@@ -230,10 +244,17 @@ fn update_gpio_maps_pio_gpiobase_16_outputs_to_gpio_in_hi() {
     let mut emu = Emulator::new(Config::default());
 
     emu.bus.pio[1].write32(0x168, 16, 0);
+    // With GPIOBASE 16, local pins 0/18/19/31 are physical GPIO 16/34/35/47.
+    // Route each to PIO1 (FUNCSEL 7) and enable a machine.
+    for phys in [16u32, 34, 35, 47] {
+        emu.bus.write32(0x4002_8000 + phys * 8 + 4, 7, 0);
+    }
+    emu.bus.pio[1].set_sm_enabled(0, true);
     emu.bus.pio[1].pad_out = (1 << 0) | (1 << 18) | (1 << 19) | (1 << 31);
     emu.bus.pio[1].pad_oe = (1 << 0) | (1 << 18) | (1 << 31);
     // PIO2 stays at base 0; this guards against accidentally making
     // GPIOBASE global instead of per block.
+    route_pin_to_pio(&mut emu, 2, 3);
     emu.bus.pio[2].pad_out = 1 << 3;
     emu.bus.pio[2].pad_oe = 1 << 3;
 

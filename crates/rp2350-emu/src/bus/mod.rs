@@ -323,7 +323,15 @@ pub struct Bus {
     pub(crate) timer1: TimerRegs,
     /// UART0/1 — PL011-derived UARTs at `0x4007_0000` / `0x4007_4000`
     /// (HLD V5 §6 row 2). Indexed `[0]=UART0`, `[1]=UART1`.
-    pub(crate) uart: [UartRegs; 2],
+    /// Patch (testbench): whether IO_BANK0's PROC0_INTE/INTS is asserting.
+    ///
+    /// `update_gpio` cannot drive the NVIC itself (it borrows `bus`), so it stores
+    /// the level here and the per-quantum peripheral tick applies it as
+    /// `IO_IRQ_BANK0` (IRQ 21).
+    pub io_bank0_irq_asserted: bool,
+    /// Patch (testbench): public so a harness can read UART output.
+    /// See `UartRegs::tx_captured`.
+    pub uart: [UartRegs; 2],
     /// SPI0/1 — PL022-derived SPIs at `0x4008_0000` / `0x4008_4000`.
     pub(crate) spi: [SpiRegs; 2],
     /// I2C0/1 — DesignWare DW_apb_i2c at `0x4009_0000` / `0x4009_4000`.
@@ -334,7 +342,7 @@ pub struct Bus {
     pub(crate) pwm: PwmRegs,
     /// IO_BANK0 plain-storage GPIO control (HLD V5 §5.8).
     /// Patch (testbench): public so the harness can honour OUTOVER/OEOVER when
-    /// deciding what the chip drives on a pad.
+    /// deciding what the chip drives on a pad. See `docs/vendored-rp2350-emu-patches.md`.
     pub io_bank0: IoBank0Regs,
     /// PADS_BANK0 plain-storage pad drive/pull control.
     pub(crate) pads_bank0: PadsBank0Regs,
@@ -611,6 +619,7 @@ impl Bus {
                 UartRegs::new(IRQ_UART0_IRQ, DREQ_UART0_TX, DREQ_UART0_RX),
                 UartRegs::new(IRQ_UART1_IRQ, DREQ_UART1_TX, DREQ_UART1_RX),
             ],
+            io_bank0_irq_asserted: false,
             spi: [
                 SpiRegs::new(IRQ_SPI0_IRQ, DREQ_SPI0_TX, DREQ_SPI0_RX),
                 SpiRegs::new(IRQ_SPI1_IRQ, DREQ_SPI1_TX, DREQ_SPI1_RX),
@@ -1181,6 +1190,27 @@ impl Bus {
     /// every cycle, unconditionally. A follow-up HLD will add a gate
     /// if `paced_bench_rp2350` regression exceeds the §9.8 threshold."
     pub(crate) fn tick_peripherals(&mut self, sys_clks: u32) {
+        // Patch (testbench): drive the IO_BANK0 NVIC line. `update_gpio` cannot do
+        // it directly because it borrows `bus`, so it leaves the level here.
+        // IRQ 21 is IO_IRQ_BANK0 on RP2350 (`intctrl.h`).
+        // RP2350 routes IO_IRQ_BANK0 (21) per core, so assert it on both rather
+        // than as a shared line -- `assert_irq_shared` rejects core-local IRQs.
+        //
+        // Only ASSERT here; never clear. `INTR` is sticky until firmware writes 1
+        // to it, so `INTS` stays set while an interrupt is outstanding. Clearing on
+        // every tick raced the core's per-step `merge_irq_pending` and wiped the
+        // pending bit before the exception arbiter ever saw it, which is why
+        // `hello_gpio_irq` never entered its handler with INTS clearly asserting.
+        // Assert on both cores: this is a peripheral raising a line, and the
+        // per-core NVIC decides who takes it. `merge_irq_pending` only latches
+        // bits the receiving core has enabled, so a core that has not enabled the
+        // line is unaffected.
+        if self.io_bank0_irq_asserted {
+            for core in 0..2 {
+                self.assert_irq_core(core, 21);
+            }
+        }
+
         // TICKS runs unconditionally — there is no RESETS bit for the
         // tick generator (it is bus-level plumbing). Advance all six
         // domains; consumers (TIMER0/TIMER1/RISCV-MTIME) drain edges.

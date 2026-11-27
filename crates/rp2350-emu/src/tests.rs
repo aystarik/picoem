@@ -9387,6 +9387,20 @@ fn decode_cache_classify_is_pure_table() {
 // External GPIO stimulus overlay (gpio_external_in + gpio_external_mask)
 // ============================================================================
 
+/// Route `pins` to PIO0 via `GPIOn_CTRL.FUNCSEL`.
+///
+/// `update_gpio` only lets a PIO block drive a pin that is actually routed to it
+/// (FUNCSEL 6 = PIO0, 7 = PIO1, 8 = PIO2). Tests that poke `pad_out`/`pad_oe`
+/// directly must set this first, or the block legitimately drives nothing.
+fn route_pins_to_pio0(emu: &mut crate::Emulator, pins: &[u32]) {
+    for pin in pins {
+        let ctrl = 0x4002_8000 + pin * 8 + 4;
+        emu.bus.write32(ctrl, 6, 0);
+    }
+    // A block with every SM disabled drives nothing, so enable one.
+    emu.bus.pio[0].set_sm_enabled(0, true);
+}
+
 /// External stimulus must dominate on masked bits and leave PIO/SIO output
 /// untouched on unmasked bits. Covers the post-review Fix #2 in the
 /// OneROM full-system harness.
@@ -9405,6 +9419,7 @@ fn gpio_external_stimulus_overlays_masked_bits() {
 
     // Force PIO0 to drive bit 0 (unmasked) high. We poke pad_out / pad_oe
     // directly — we're only interested in what `update_gpio` composes.
+    route_pins_to_pio0(&mut emu, &[0, 5, 10, 12]);
     emu.bus.pio[0].pad_oe = 0x0000_0001;
     emu.bus.pio[0].pad_out = 0x0000_0001;
 
@@ -9446,6 +9461,7 @@ fn gpio_external_mask_zero_is_noop() {
         0,
     );
 
+    route_pins_to_pio0(&mut emu, &[0, 1, 2, 3, 4, 5, 6, 7]);
     emu.bus.pio[0].pad_oe = 0x0000_00FF;
     emu.bus.pio[0].pad_out = 0x0000_005A;
 
@@ -11442,14 +11458,17 @@ mod stage1_execute_coverage {
 
     // ---- CPS / PRIMASK / FAULTMASK ----
 
-    // line 662: CPS affect_i branch (bit 0 set). CPSIE I (im=0, affect I).
+    // CPS encoding, verified with arm-none-eabi-as:
+    //   cpsid i  = 0xB672   cpsid f  = 0xB671
+    //   cpsid if = 0xB673   cpsie i  = 0xB662   cpsie f  = 0xB661
+    // Bit 4 selects disable (1) / enable (0); bit 1 is I (PRIMASK), bit 0 is
+    // F (FAULTMASK). An earlier version of this test had the I and F bits
+    // swapped, matching a decoder bug that set FAULTMASK for `cpsid i`.
     #[test]
     fn cpsie_i_clears_primask() {
         let mut c = CortexM33::for_test(0);
         c.regs.primask = 1;
-        // CPSIE I: bit 4 = 0 (enable → im=0), bit 0 = 1.
-        // Base 0xB660 | 0x01 = 0xB661
-        c.execute_one(0xB661);
+        c.execute_one(0xB662);
         assert_eq!(c.regs.primask, 0, "CPSIE clears PRIMASK");
     }
 
@@ -11457,19 +11476,16 @@ mod stage1_execute_coverage {
     fn cpsid_i_sets_primask() {
         let mut c = CortexM33::for_test(0);
         c.regs.primask = 0;
-        // CPSID I: bit 4 = 1 (im=1), bit 0 = 1.
-        // Base 0xB660 | 0x10 | 0x01 = 0xB671
-        c.execute_one(0xB671);
+        c.execute_one(0xB672);
         assert_eq!(c.regs.primask, 1);
+        assert_eq!(c.regs.faultmask, 0, "CPSID i must not touch FAULTMASK");
     }
 
-    // line 665: CPS affect_f branch (bit 1 set). CPSIE F / CPSID F.
     #[test]
     fn cpsie_f_clears_faultmask() {
         let mut c = CortexM33::for_test(0);
         c.regs.faultmask = 1;
-        // CPSIE F: bit 4 = 0, bit 1 = 1. 0xB660 | 0x02 = 0xB662
-        c.execute_one(0xB662);
+        c.execute_one(0xB661);
         assert_eq!(c.regs.faultmask, 0);
     }
 
@@ -11477,9 +11493,9 @@ mod stage1_execute_coverage {
     fn cpsid_f_sets_faultmask() {
         let mut c = CortexM33::for_test(0);
         c.regs.faultmask = 0;
-        // CPSID F: bit 4 = 1, bit 1 = 1. 0xB660 | 0x10 | 0x02 = 0xB672
-        c.execute_one(0xB672);
+        c.execute_one(0xB671);
         assert_eq!(c.regs.faultmask, 1);
+        assert_eq!(c.regs.primask, 0, "CPSID f must not touch PRIMASK");
     }
 
     // CPS with neither bit set — hits both `if` false arms.
@@ -22468,20 +22484,15 @@ mod stage8_workerbus_smoke {
 
     #[test]
     fn wide_misc_cpsie_cpsid() {
-        // Note: the emulator's CPS dispatch treats bit 0 of the opcode as
-        // the "I" (PRIMASK) select (see `execute.rs:660`). The ARMv7-M
-        // architectural encoding uses bit 1 for I; we follow the emulator
-        // convention here so the test exercises the dispatch path.
+        // CPS bit 1 selects I (PRIMASK) and bit 0 selects F (FAULTMASK),
+        // verified with arm-none-eabi-as: cpsid i = 0xB672, cpsie i = 0xB662.
         let (mut c, mut bus) = core_and_worker_bus();
-        // CPSID with bit 0 set (emulator's "I" bit) and im=1:
-        // 0xB671 = 1011_0110_0111_0001
-        narrow_at(&mut bus, 0x2000_3400, 0xB671);
+        narrow_at(&mut bus, 0x2000_3400, 0xB672); // cpsid i
         c.regs.set_pc(0x2000_3400);
         c.step_no_atomics(&mut bus);
         assert_eq!(c.regs.primask, 1);
 
-        // CPSIE: im=0, bit 0 set → clear PRIMASK. 0xB661.
-        narrow_at(&mut bus, 0x2000_3410, 0xB661);
+        narrow_at(&mut bus, 0x2000_3410, 0xB662); // cpsie i
         c.regs.set_pc(0x2000_3410);
         c.step_no_atomics(&mut bus);
         assert_eq!(c.regs.primask, 0);
@@ -28460,16 +28471,34 @@ mod stage3_timer_misc_residue {
         io_bank0::IoBank0Regs::new()
     }
 
+    /// Latch raw INTR bits the way hardware does.
+    ///
+    /// INTR is write-1-to-clear, so it cannot be seeded by writing the register.
+    /// Instead route every pin that owns a set bit to SIO and drive it high,
+    /// which latches each pin's LEVEL_HIGH bit.
+    fn latch_intr(b: &mut io_bank0::IoBank0Regs, group: usize, bits: u32) {
+        for pin in 0..8usize {
+            if bits & (1 << pin) != 0 {
+                let p = group * 8 + pin;
+                b.write32((p as u32) * 8 + 4, 0x5, 0); // FUNCSEL = SIO
+            }
+        }
+        b.sample_interrupts(0xFFFF_FFFF_FFFF_FFFF);
+    }
+
     /// INTR write via BITCLR alias clears named bits in storage. Confirms
     /// the section=0 arm in `write32`.
     #[test]
     fn io_bank0_intr_write_alias_bitclr() {
         let mut b = new_io_bank0();
-        // Plain-write INTR group 0 to 0xFF.
-        b.write32(0x230, 0xFF, 0);
+        // INTR is W1C on the normal alias, so latch the raw bits through the
+        // sampler rather than by writing the register.
+        latch_intr(&mut b, 0, 0xFF);
+        let raw = b.read32(0x230);
+        assert_ne!(raw, 0, "sampler must latch something");
         // BITCLR alias — clear the low 4 bits.
         b.write32(0x230, 0x0F, 3);
-        assert_eq!(b.read32(0x230), 0xF0);
+        assert_eq!(b.read32(0x230), raw & !0x0F);
     }
 
     /// PROC1 INTS read derives `(intr | proc1_intf) & proc1_inte`.
@@ -28484,15 +28513,16 @@ mod stage3_timer_misc_residue {
     #[test]
     fn io_bank0_proc1_ints_derived() {
         let mut b = new_io_bank0();
-        b.write32(0x230, 0xF, 0); // INTR group 0
+        latch_intr(&mut b, 0, 0xF); // INTR group 0, pins 0-3 LEVEL_HIGH
         let proc1_inte = 0x290u32;
         let proc1_ints = 0x2C0u32;
-        b.write32(proc1_inte, 0xC, 0);
-        // INTS = (INTR | INTF) & INTE = (0xF | 0) & 0xC = 0xC.
-        assert_eq!(b.read32(proc1_ints), 0xC);
+        // Enable pin 1's LEVEL_HIGH (bit 4+1 = 5) and pin 0's (bit 1).
+        b.write32(proc1_inte, (1 << 1) | (1 << 5), 0);
+        let ints = b.read32(proc1_ints);
+        assert_eq!(ints, (1 << 1) | (1 << 5), "INTS = INTR & INTE");
         // Writing PROC1_INTS is read-only (section 6 in write match).
         b.write32(proc1_ints, 0xFFFF_FFFF, 0);
-        assert_eq!(b.read32(proc1_ints), 0xC);
+        assert_eq!(b.read32(proc1_ints), ints);
     }
 
     /// Dormant-wake INTS read derives `(intr | dwake_intf) & dwake_inte`.
@@ -28509,14 +28539,17 @@ mod stage3_timer_misc_residue {
         let dwake_inte = 0x2D8u32;
         let dwake_intf = 0x2F0u32;
         let dwake_ints = 0x308u32;
-        b.write32(0x230, 0xF0, 0); // INTR group 0 = 0xF0
-        b.write32(dwake_inte, 0xC0, 0);
+        latch_intr(&mut b, 0, 0xF0); // pins 4-7 LEVEL_HIGH
+        // Each pin owns four bits within the group, so pin 6's LEVEL_HIGH is
+        // bit 25 and pin 7's is bit 29. INTE must name those, not 0xC0 (which
+        // is pin 1's edge classes).
+        let expected = (1u32 << 25) | (1u32 << 29);
+        b.write32(dwake_inte, expected, 0);
         b.write32(dwake_intf, 0x00, 0);
-        // INTS = (0xF0 | 0) & 0xC0 = 0xC0.
-        assert_eq!(b.read32(dwake_ints), 0xC0);
+        assert_eq!(b.read32(dwake_ints), expected);
         // Write to DWAKE_INTS is read-only (section 9 in write).
         b.write32(dwake_ints, 0xFFFF_FFFF, 0);
-        assert_eq!(b.read32(dwake_ints), 0xC0);
+        assert_eq!(b.read32(dwake_ints), expected);
     }
 
     /// Offset between GPIO_BANK_END and INT_BLOCK_START — neither

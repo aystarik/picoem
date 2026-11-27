@@ -87,6 +87,7 @@ pub const UARTPCELLID3: u32 = 0xFFC;
 // --- UARTCR bits ------------------------------------------------------
 const UARTCR_UARTEN: u32 = 1 << 0;
 const UARTCR_LBE: u32 = 1 << 7;
+
 /// Patch (testbench): how many transmitted bytes to retain before dropping.
 /// 64 KiB is far more than any test needs and bounds a runaway printf.
 const TX_CAPTURE_LIMIT: usize = 64 * 1024;
@@ -315,11 +316,6 @@ impl UartRegs {
         std::mem::take(&mut self.tx_captured)
     }
 
-    /// Patch (testbench): transmitted bytes dropped after hitting the limit.
-    pub fn tx_capture_dropped(&self) -> u64 {
-        self.tx_capture_dropped
-    }
-
     /// Patch (testbench): deliver host bytes to the RX FIFO, as if they arrived
     /// on the RX pin.
     ///
@@ -352,6 +348,11 @@ impl UartRegs {
             1
         };
         cap.saturating_sub(self.rx_fifo.len())
+    }
+
+    /// Patch (testbench): transmitted bytes dropped after hitting the limit.
+    pub fn tx_capture_dropped(&self) -> u64 {
+        self.tx_capture_dropped
     }
 
     /// Translate `UARTIFLS.TXIFLSEL` (bits [2:0]) into the "drain below"
@@ -574,8 +575,8 @@ impl UartRegs {
         while self.tx_cycle_accum >= sysclks_per_byte && !self.tx_fifo.is_empty() {
             self.tx_cycle_accum -= sysclks_per_byte;
             let byte = self.tx_fifo.pop_front().unwrap();
-            // Patch (testbench): a byte leaving the FIFO is what the shift register
-            // would transmit, so record it here.
+            // Patch (testbench): a byte leaving the FIFO is what the shift
+            // register would transmit, so record it here.
             if self.tx_captured.len() < TX_CAPTURE_LIMIT {
                 self.tx_captured.push(byte);
             } else {

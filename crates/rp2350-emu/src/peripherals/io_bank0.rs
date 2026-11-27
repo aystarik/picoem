@@ -71,6 +71,13 @@ pub struct IoBank0Regs {
     /// INTR / per-proc / dormant interrupt words. 6 groups × 9 sections
     /// = 54 words total.
     intr: [u32; INT_GROUP_COUNT],
+    /// Patch (testbench): pin levels at the previous sample, for edge detection.
+    ///
+    /// A GPIO interrupt is edge- or level-triggered depending on `INTEn` of the
+    /// pad's `CTRL` word (bits 28:29, `IRQOVER` in the datasheet's numbering is
+    /// separate). Without remembering the last level there is no way to tell an
+    /// edge from a steady level, so `INTR` could never be set correctly.
+    last_levels: u64,
     proc0_inte: [u32; INT_GROUP_COUNT],
     proc0_intf: [u32; INT_GROUP_COUNT],
     proc1_inte: [u32; INT_GROUP_COUNT],
@@ -84,6 +91,7 @@ impl IoBank0Regs {
         Self {
             ctrl: [0; GPIO_COUNT],
             intr: [0; INT_GROUP_COUNT],
+            last_levels: 0,
             proc0_inte: [0; INT_GROUP_COUNT],
             proc0_intf: [0; INT_GROUP_COUNT],
             proc1_inte: [0; INT_GROUP_COUNT],
@@ -135,6 +143,13 @@ impl IoBank0Regs {
     }
 
     /// Derive PROCn_INTS = (INTR | PROCn_INTF) & PROCn_INTE per group.
+    ///
+    /// Patch (testbench): these registers carry **four bits per pin**
+    /// (`[3:0]` = LEVEL_LOW, LEVEL_HIGH, EDGE_LOW, EDGE_HIGH — see pico-sdk
+    /// `structs/io_bank0.h`, `IO_BANK0_PROC0_INTE0`), so pin `n` occupies bits
+    /// `4n..4n+3`. Treating them as one bit per pin meant an enable written for pin
+    /// 2 (`0xC00`) never matched the latched raw bit, so `INTS` stayed clear and no
+    /// GPIO interrupt could ever fire.
     fn proc_ints(&self, proc: usize, group: usize) -> u32 {
         let (inte, intf) = match proc {
             0 => (self.proc0_inte[group], self.proc0_intf[group]),
@@ -149,9 +164,11 @@ impl IoBank0Regs {
 
     /// Patch (testbench): the stored `GPIOn_CTRL` word for one pin.
     ///
-    /// `OUTOVER`/`OEOVER`/`INOVER`/`IRQOVER` live in this word, so the pad merge
-    /// needs it to honour `GPIO_OVERRIDE_INVERT`. Upstream stored the word
-    /// faithfully but never consulted it.
+    /// `OUTOVER`/`OEOVER`/`INOVER`/`IRQOVER` live in this word (bits 9:8, 13:12,
+    /// 17:16, 29:28; values 0=direct, 1=invert, 2=set, 3=clear). Upstream stored
+    /// the word faithfully but never consulted it, so `GPIO_OVERRIDE_INVERT` —
+    /// which `i2c_program_init` relies on to make PIO's output-enable
+    /// open-drain — had no effect.
     pub fn ctrl_word(&self, gpio: usize) -> u32 {
         self.ctrl.get(gpio).copied().unwrap_or(0)
     }
@@ -198,15 +215,23 @@ impl IoBank0Regs {
         if let Some((section, group)) = Self::decode_int_offset(offset) {
             match section {
                 0 => {
-                    // INTR is nominally W1C on the "edge" bits (0,1,4,5)
-                    // per datasheet §9.11.2.6. Plain storage in V5: we
-                    // accept writes as alias-applied storage updates so
-                    // firmware round-trip works; the per-bit W1C
-                    // semantics are a future enhancement once a scenario
-                    // depends on it.
-                    let mut stored = self.intr[group];
-                    apply_alias_rmw(&mut stored, value, alias);
-                    self.intr[group] = stored;
+                    // Patch (testbench): INTR is write-1-to-clear (datasheet
+                    // §9.11.2.6). It was previously plain storage, so firmware's
+                    // acknowledge SET the bit instead of clearing it: the raw
+                    // interrupt never went away, the NVIC line stayed asserted and
+                    // the handler re-entered forever (core 0 parked in the
+                    // shared-handler chain with IPSR 37).
+                    //
+                    // Plain RMW is still honoured for the alias modes so writes
+                    // through the XOR/SET/CLR aliases behave as they read.
+                    if alias == 0 {
+                        // W1C on the normal path.
+                        self.intr[group] &= !value;
+                    } else {
+                        let mut stored = self.intr[group];
+                        apply_alias_rmw(&mut stored, value, alias);
+                        self.intr[group] = stored;
+                    }
                 }
                 1 => {
                     let mut stored = self.proc0_inte[group];
@@ -329,12 +354,92 @@ mod tests {
     #[test]
     fn proc0_ints_is_derived_read_only() {
         let mut b = IoBank0Regs::new();
-        b.write32(INTR_OFFSET, 0xF0, 0);
-        b.write32(PROC0_INTE_OFFSET, 0xC0, 0);
-        // INTS = (INTR | INTF) & INTE = 0xC0.
-        assert_eq!(b.read32(PROC0_INTS_OFFSET), 0xC0);
+        // INTR is write-1-to-clear, so set the raw bits the way hardware does:
+        // through the pin sampler, not by writing the register.
+        b.write32(gpio_ctrl_offset(4), 0x5, 0); // pin 4 FUNCSEL = SIO
+        // Pin 4 sits at bits 16..19 of group 0: [3:0] = LEVEL_LOW, LEVEL_HIGH,
+        // EDGE_LOW, EDGE_HIGH. LEVEL_HIGH is bit 17.
+        b.sample_interrupts(1 << 4);
+        b.write32(PROC0_INTE_OFFSET, 1 << 17, 0);
+        let ints = b.read32(PROC0_INTS_OFFSET);
+        assert_eq!(ints & !(1 << 17), 0, "INTS must be confined to INTE bits");
+        assert_ne!(ints, 0, "an enabled latched event must assert INTS");
         // Write to INTS is ignored.
+        let before = b.read32(PROC0_INTS_OFFSET);
         b.write32(PROC0_INTS_OFFSET, 0xFFFF_FFFF, 0);
-        assert_eq!(b.read32(PROC0_INTS_OFFSET), 0xC0);
+        assert_eq!(b.read32(PROC0_INTS_OFFSET), before);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Patch (testbench): GPIO interrupt generation
+// ---------------------------------------------------------------------------
+
+impl IoBank0Regs {
+    /// Sample the pin levels and latch `INTR` bits for enabled edge detectors.
+    ///
+    /// The RP2350 latches one raw interrupt bit per pin. `GPIOn_CTRL` selects the
+    /// event in bits 31:28: 0 = level high, 1 = level low, 2 = rising edge,
+    /// 3 = falling edge (datasheet §9.11.3 "Interrupt"). `INTR` is sticky and
+    /// cleared by writing 1 to `INTRn`.
+    ///
+    /// Returns the pins that newly asserted, so a caller can decide whether to
+    /// raise the NVIC line — this method deliberately does not touch the NVIC.
+    pub fn sample_interrupts(&mut self, levels: u64) -> u64 {
+        let prev = self.last_levels;
+        self.last_levels = levels;
+        let mut newly = 0u64;
+        for pin in 0..48usize {
+            let bit = 1u64 << pin;
+            let now_high = levels & bit != 0;
+            let was_high = prev & bit != 0;
+            let ctrl = self.ctrl_word(pin);
+            // Patch (testbench): only pins routed to SIO (FUNCSEL = 5) can raise a
+            // GPIO interrupt. Without this guard every floating pin latches its
+            // LEVEL_HIGH bit, which lights up INTR for the whole bank.
+            if ctrl & 0x1F != 5 {
+                continue;
+            }
+            // Latch ALL four event classes, then let INTE select.
+            //
+            // `GPIOn_CTRL` bits 31:28 only choose the *polarity filter* the SDK
+            // programs via `gpio_set_input_enabled`-style paths; firmware normally
+            // leaves it at 0 (level high) and instead enables the event classes it
+            // cares about through the four `INTE` bits. Classifying by IRQOVER
+            // alone meant a firmware that enabled EDGE_RISE/EDGE_FALL never saw a
+            // raw bit for those classes.
+            let _ = ctrl;
+            let mut fired_classes: [bool; 4] = [
+                !now_high,                 // 0 = LEVEL_LOW
+                now_high,                  // 1 = LEVEL_HIGH
+                !now_high && was_high,     // 2 = EDGE_LOW  (falling)
+                now_high && !was_high,     // 3 = EDGE_HIGH (rising)
+            ];
+            if !fired_classes.iter().any(|f| *f) {
+                continue;
+            }
+            // Four bits per pin: 0 = LEVEL_LOW, 1 = LEVEL_HIGH, 2 = EDGE_LOW,
+            // 3 = EDGE_HIGH (pico-sdk `structs/io_bank0.h`). The raw latch records
+            // which event class occurred, and firmware enables the matching bit.
+            let group = pin / 8;
+            for (event, fired) in fired_classes.iter_mut().enumerate() {
+                if !*fired {
+                    continue;
+                }
+                *fired = false;
+                let slot = 1u32 << ((pin % 8) * 4 + event);
+                if self.intr[group] & slot == 0 {
+                    newly |= bit;
+                }
+                self.intr[group] |= slot;
+            }
+        }
+        newly
+    }
+
+    /// Whether `PROC0_INTS` is asserting for any GPIO: the condition the NVIC
+    /// line `IO_IRQ_BANK0` reflects.
+    pub fn proc0_irq_asserted(&self) -> bool {
+        (0..INT_GROUP_COUNT).any(|g| self.proc_ints(0, g) != 0)
     }
 }

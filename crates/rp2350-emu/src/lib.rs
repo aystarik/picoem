@@ -1190,10 +1190,10 @@ impl Emulator {
         // IO_BANK0, so `GPIO_OVERRIDE_INVERT` did nothing. pico-examples'
         // `i2c_program_init` sets OEOVER=invert on SDA and SCL to turn PIO's
         // push-pull drive into open-drain: with the override, PIO driving OE=1
-        // *releases* the line and OE=0 pulls it low. Without it the sense is
+        // *releases* the line and OE=0 pulls it low. Without it, the sense is
         // exactly backwards and the bus is held low forever.
         //
-        // Field positions per pico-sdk `io_bank0.h`:
+        // Field positions per pico-sdk `io_bank0.h` (NOT what you might guess):
         //   OUTOVER bits 13:12   OEOVER bits 15:14   INOVER bits 17:16
         //   IRQOVER bits 29:28
         // Values: 0=direct, 1=invert, 2=set (high), 3=clear (low).
@@ -1224,10 +1224,10 @@ impl Emulator {
         // "output enabled, value 0". So enabling one extra machine on any block
         // drags unrelated pins low and fights whatever is really driving them.
         let mut pin_pio = [None::<usize>; 32];
-        for pin in 0..32usize {
+        for (pin, slot) in oe_over.iter_mut().enumerate() {
             let ctrl = self.bus.io_bank0.ctrl_word(pin);
-            oe_over[pin] = (ctrl >> 14) & FIELD_MASK;
-            out_over[pin] = (ctrl >> 12) & FIELD_MASK;
+            *slot = (ctrl >> 14) & FIELD_MASK; // OEOVER
+            out_over[pin] = (ctrl >> 12) & FIELD_MASK; // OUTOVER
             let funcsel = ctrl & 0x1F;
             if (6..=8).contains(&funcsel) {
                 pin_pio[pin] = Some((funcsel - 6) as usize);
@@ -1246,16 +1246,20 @@ impl Emulator {
         }
         let mut out_hi = 0u32;
         for (block, pio) in self.bus.pio.iter().enumerate() {
-            // Patch (testbench): a block with every SM disabled drives nothing.
-            // This guard must come before the OVER fields: `pad_oe` is 0 there,
-            // and under OEOVER=invert a 0 inverts into "output enabled, value 0",
-            // so the idle block claims every pin on the chip and holds it low.
+            // A block with every SM disabled drives nothing. This guard has to
+            // come before the OVER fields: `pad_oe` is 0 there, and under
+            // OEOVER=invert a 0 inverts into "output enabled, value 0" — i.e. the
+            // idle block claims every pin on the chip and holds it low.
+            //
+            // This was the cause of SDA being pinned low for an entire run while
+            // SCL still toggled (SCL's side-set keeps re-driving its own bit, so
+            // only the untouched pins showed the symptom).
             if !pio.any_sm_enabled() {
                 continue;
             }
             let (pio_out_lo, pio_out_hi) = pio.local_to_physical_pins(pio.pad_out);
             let (mut pio_oe_lo, pio_oe_hi) = pio.local_to_physical_pins(pio.pad_oe);
-            let mut pio_out = pio_out_lo;
+            // Apply OEOVER/OUTOVER per pin to what PIO presents.
             for pin in 0..32usize {
                 // Patch (testbench): only the block the pin is routed to drives it.
                 if pin_pio[pin] != Some(block) {
@@ -1265,6 +1269,13 @@ impl Emulator {
                 let oe_direct = pio_oe_lo & bit != 0;
                 let oe = apply_over(oe_direct, oe_over[pin]);
                 pio_oe_lo = if oe { pio_oe_lo | bit } else { pio_oe_lo & !bit };
+            }
+            let mut pio_out = pio_out_lo;
+            for pin in 0..32usize {
+                if pin_pio[pin] != Some(block) {
+                    continue;
+                }
+                let bit = 1u32 << pin;
                 let dir = pio_out_lo & bit != 0;
                 let want = apply_over(dir, out_over[pin]);
                 pio_out = if want { pio_out | bit } else { pio_out & !bit };
@@ -1278,6 +1289,20 @@ impl Emulator {
             (out_lo & !ext_mask) | (ext_val & ext_mask),
             Ordering::Relaxed,
         );
+
+        // Patch (testbench): latch GPIO interrupts from the merged pin state and
+        // drive the NVIC line. IRQ 21 is IO_IRQ_BANK0 on RP2350
+        // (`intctrl.h`). `sample_interrupts` is level/edge aware via GPIOn_CTRL.
+        // Patch (testbench): latch GPIO interrupts from the merged pin state.
+        //
+        // `io_bank0` is a field of `bus`, so the IRQ line cannot be driven from
+        // inside this borrow. Record the level and let the caller apply it.
+        {
+            let levels = (self.bus.gpio_in.load(Ordering::Relaxed) as u64)
+                | ((self.bus.gpio_in_hi.load(Ordering::Relaxed) as u64) << 32);
+            self.bus.io_bank0.sample_interrupts(levels);
+            self.bus.io_bank0_irq_asserted = self.bus.io_bank0.proc0_irq_asserted();
+        }
 
         let ext_mask_hi = self.bus.gpio_external_mask_hi;
         let ext_val_hi = self.bus.gpio_external_in_hi.load(Ordering::Relaxed);

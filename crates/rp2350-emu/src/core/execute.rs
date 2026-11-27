@@ -784,23 +784,25 @@ impl CortexM33 {
             }
             0b0110 => {
                 // CPS: CPSIE/CPSID — affects PRIMASK/FAULTMASK
-                // Patch (testbench): CPS bit layout was off by one.
                 //
-                // Verified against `arm-none-eabi-as`:
+                // Patch (testbench): bit layout was off by one. Verified against
+                // `arm-none-eabi-as`:
+                //   cpsid i  = 0xB672   cpsid f  = 0xB671   cpsid if = 0xB673
+                //   cpsie i  = 0xB662
+                // So bit 0 = "enable" (im), bit 1 = I (PRIMASK), bit 2 = F
+                // (FAULTMASK). The previous decode read bit 0 as I and bit 1 as F,
+                // which meant `cpsid f` set PRIMASK instead of FAULTMASK and
+                // `cpsid if` left FAULTMASK clear. The observable symptom was the
+                // reverse: `execution_priority()` returned -1 (FAULTMASK-masked)
+                // after firmware had only ever executed `cpsid i`.
+                let im = ((opcode >> 4) & 1) as u32;
+                // ARMv8-M encoding, confirmed against arm-none-eabi-as:
                 //   0xB672 CPSID i  -> PRIMASK = 1
                 //   0xB671 CPSID f  -> FAULTMASK = 1
                 //   0xB673 CPSID if -> both
                 //   0xB662 CPSIE i  -> PRIMASK = 0
-                // Bit 1 is I (PRIMASK), bit 0 is F (FAULTMASK), bit 4 selects
-                // disable/enable. These are separate special-purpose registers,
-                // not xPSR bits.
-                //
-                // The previous decode read bit 0 as I and bit 1 as F, so
-                // `cpsid i` set FAULTMASK and left PRIMASK clear. FAULTMASK makes
-                // `execution_priority()` return -1 and masks every interrupt, which
-                // is why the SDK's `hello_gpio_irq` never entered its callback with
-                // INTR, INTS, ISER and ISPR all reading correct.
-                let im = ((opcode >> 4) & 1) as u32;
+                // Bit 1 = I (PRIMASK), bit 0 = F (FAULTMASK), bit 4 = disable.
+                // These are separate special-purpose registers, not xPSR bits.
                 let affect_i = opcode & (1 << 1) != 0; // bit 1 = I (PRIMASK)
                 let affect_f = opcode & (1 << 0) != 0; // bit 0 = F (FAULTMASK)
                 if affect_i {

@@ -491,7 +491,6 @@ impl StateMachine {
             }
             StallKind::IrqWait { index } => {
                 // Wait until the flag we set is cleared by someone else
-
                 (*irq_flags >> (index & 7)) & 1 != 0
             }
         }
@@ -552,16 +551,15 @@ impl StateMachine {
             if side_pindir {
                 let mut pd = self.sideset_dirs;
                 Self::write_pin_field(&mut pd, ss_val as u32, sideset_base, actual_pins);
-                // Patch (testbench): mark that this SM has applied at least one
-            // side-set, so the pad merge can distinguish "side-set says 0" from
-            // "side-set has never run".
-            self.sideset_applied = true;
-            self.sideset_dirs = pd;
+                self.sideset_dirs = pd;
             } else {
                 let mut sp = self.sideset_pins;
                 Self::write_pin_field(&mut sp, ss_val as u32, sideset_base, actual_pins);
                 self.sideset_pins = sp;
             }
+            // Mark that this SM has applied at least one side-set, so the merge
+            // can distinguish "side-set says 0" from "side-set has never run".
+            self.sideset_applied = true;
         }
     }
 

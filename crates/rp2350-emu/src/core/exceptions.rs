@@ -393,6 +393,22 @@ impl CortexM33 {
         }
         self.regs.sync_sp_from_banked();
 
+        // Patch (testbench): ARMv8-M DDI0553 §B3.4.4 — FAULTMASK is cleared on
+        // exception return unless returning to an NMI handler.
+        //
+        // The mask registers (PRIMASK, FAULTMASK, BASEPRI) are NOT part of xPSR in
+        // ARMv8-M: they are separate special-purpose registers, so they are not
+        // stacked and not restored. Their only lifecycle outside explicit MSR is
+        // this automatic FAULTMASK clear. Without it FAULTMASK, once set, stays set
+        // for the rest of the run and `execution_priority()` is pinned at -1, which
+        // masks every interrupt permanently.
+        //
+        // `post_pop_ipsr == 2` means the return target is the NMI handler, where the
+        // architecture keeps FAULTMASK set.
+        if post_pop_ipsr != 2 {
+            self.regs.faultmask = 0;
+        }
+
         // Active exception was already cleared in the tail-chain
         // speculation step above.
 

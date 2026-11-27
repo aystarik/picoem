@@ -235,19 +235,6 @@ impl PioBlock {
     /// All 8 IRQ flags appear; the NVIC-routable subset is determined
     /// by which bits the firmware sets in IRQ0_INTE / IRQ1_INTE.
     #[inline]
-    pub fn raw_intr_rp2350(&self) -> u32 {
-        let mut v: u32 = (self.irq_flags as u32) << 8; // IRQ[7:0] → bits [15:8]
-        for i in 0..4u32 {
-            if !self.sm[i as usize].rx_fifo.is_empty() {
-                v |= 1 << i; // RXNEMPTY → bits [3:0]
-            }
-            if !self.sm[i as usize].tx_fifo.is_full() {
-                v |= 1 << (4 + i); // TXNFULL → bits [7:4]
-            }
-        }
-        v
-    }
-
     /// Live `FDEBUG` stall bits, derived from each SM's current stall state.
     ///
     /// RP2350 §11.6.4: `RXSTALL` for SM0-3 is bits 24-27, `TXSTALL` bits 28-31.
@@ -301,6 +288,19 @@ impl PioBlock {
                 crate::pio::sm::StallKind::Pull => v |= 1 << (24 + i),
                 crate::pio::sm::StallKind::Push => v |= 1 << i,
                 _ => {}
+            }
+        }
+        v
+    }
+
+    pub fn raw_intr_rp2350(&self) -> u32 {
+        let mut v: u32 = (self.irq_flags as u32) << 8; // IRQ[7:0] → bits [15:8]
+        for i in 0..4u32 {
+            if !self.sm[i as usize].rx_fifo.is_empty() {
+                v |= 1 << i; // RXNEMPTY → bits [3:0]
+            }
+            if !self.sm[i as usize].tx_fifo.is_full() {
+                v |= 1 << (4 + i); // TXNFULL → bits [7:4]
             }
         }
         v
@@ -518,10 +518,14 @@ impl PioBlock {
                 let side_pindir = (sm.execctrl >> 29) & 1 != 0;
                 if side_pindir {
                     // Side-set controls pin directions.
+                    //
                     // Only overlay once the SM has actually executed a side-set.
-                    // Before that, `sideset_dirs` is 0, and overlaying that under
-                    // OEOVER=invert reads as "output enabled, value 0" and drives
-                    // the pin low before the program has run a single instruction.
+                    // Before that, `sideset_dirs` is 0, and overlayling a 0 is
+                    // harmless in direct mode but catastrophic under
+                    // OEOVER=invert: oe=0 inverts to "output enabled, value 0",
+                    // so SCL is driven LOW before the program has run a single
+                    // instruction -- and then `wait 1 pin, 1` can never see the
+                    // clock rise.
                     if sm.sideset_applied {
                         oe = (oe & !positioned_mask) | (sm.sideset_dirs & positioned_mask);
                     }
@@ -657,6 +661,19 @@ impl PioBlock {
                 val
             }
             0x004 => self.fstat(),
+            // Patch (testbench): FDEBUG is a plain firmware-writable register in
+            // upstream, so the hardware stall bits never asserted. pico-sdk's
+            // `pio_i2c_wait_idle` waits for TXSTALL to go from clear to set:
+            //
+            //     pio->fdebug = 1u << (PIO_FDEBUG_TXSTALL_LSB + sm);  // W1C
+            //     while (!(pio->fdebug & (1 << ...) || pio_i2c_check_error(...)))
+            //
+            // With nothing ever setting the bit, the loop never terminates.
+            // Derive TXSTALL/RXSTALL from each SM's live stall state instead,
+            // OR-ing with whatever firmware has latched so W1C still works.
+            //
+            // Layout (RP2350 §11.6.4): RXSTALL SM0-3 at bits 24-27,
+            // TXSTALL SM0-3 at bits 28-31.
             0x008 => self.fdebug | self.hardware_stall_bits(),
             0x00C => self.flevel(),
             // TXF0-3: write-only, reads return 0
