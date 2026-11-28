@@ -106,6 +106,22 @@ const STATUS_MST_ACTIVITY: u32 = 1 << 5;
 /// Extend later if a scenario needs a specific slave stub.
 pub const ALWAYS_ACK_ADDRS: &[u32] = &[];
 
+/// Answers the bus owner supplies for hardware-I2C transactions.
+///
+/// The peripheral cannot borrow the bus that owns it, so the owner installs a
+/// responder instead. Everything the controller needs to decide ACK/NAK and to
+/// return a data byte goes through here.
+pub trait I2cResponder {
+    /// Does a device answer this address? `read` is true for addr+R.
+    fn ack(&mut self, addr: u8, read: bool) -> bool;
+    /// The byte a read returns.
+    fn read_byte(&mut self, addr: u8) -> u8;
+    /// A byte was written to the target.
+    fn write_byte(&mut self, addr: u8, byte: u8);
+    /// STOP or repeated START.
+    fn stop(&mut self, addr: u8);
+}
+
 /// One transaction step the peripheral performed, for the bus owner to replay.
 ///
 /// The peripheral cannot reach target devices in this model, and a sink callback
@@ -138,6 +154,8 @@ pub struct I2cRegs {
     /// Transactions performed, for the bus owner to replay against real devices.
     /// Empty and unused unless something drains it.
     pub op_log: VecDeque<I2cOp>,
+    /// Bus-owner answers. `None` keeps the historical NACK-everything behaviour.
+    pub responder: Option<Box<dyn I2cResponder + Send>>,
     /// When set, the model itself does not decide ACK/NAK: it records the op and
     /// proceeds as though the target ACKed. The bus owner answers by replaying
     /// against real devices, so a missing target surfaces as a NAK there rather
@@ -173,6 +191,7 @@ impl I2cRegs {
     pub fn new(nvic_irq: u32, dreq_tx: u8, dreq_rx: u8) -> Self {
         Self {
             op_log: VecDeque::new(),
+            responder: None,
             defer_to_owner: false,
             // DW reset value: master mode, 7-bit, fast, slave disabled,
             // restart enabled.
@@ -292,17 +311,19 @@ impl I2cRegs {
         let ten_bit = (self.con & IC_CON_10BIT_ADDR_MASTER) != 0;
         let is_read = (cmd & DATA_CMD_READ) != 0;
 
-        // Record what the controller did. The bus owner replays it against real
-        // device models; without a drainer these are simply dropped, which keeps
-        // the historical NACK-everything behaviour for the corpus scenarios.
         self.op_log.push_back(I2cOp::Address {
             addr: slave as u8,
             read: is_read,
         });
-        let ack = if self.defer_to_owner {
-            !ten_bit
+        // Ask the bus owner whether anything answers. Without a responder, keep the
+        // historical NACK-everything behaviour the corpus scenarios expect.
+        let ack = if ten_bit {
+            false
         } else {
-            !ten_bit && ALWAYS_ACK_ADDRS.contains(&slave)
+            match self.responder.as_mut() {
+                Some(r) => r.ack(slave as u8, is_read),
+                None => ALWAYS_ACK_ADDRS.contains(&slave),
+            }
         };
 
         if !ack {
@@ -320,17 +341,25 @@ impl I2cRegs {
             // the replay runs, so the firmware sees 0xFF instead of the register.
             // Leaving the FIFO empty makes `rxflr` read 0, so `i2c_read_blocking`
             // keeps polling until `push_rx` delivers the actual value.
-            if !self.defer_to_owner && self.rx_fifo.len() < I2C_FIFO_DEPTH {
-                self.rx_fifo.push_back(0xFF);
+            if self.rx_fifo.len() < I2C_FIFO_DEPTH {
+                let byte = match self.responder.as_mut() {
+                    Some(r) => r.read_byte(slave as u8),
+                    None => 0xFF,
+                };
+                self.rx_fifo.push_back(byte as u32);
             }
             if self.rx_fifo.len() > (self.rx_tl as usize) {
                 self.raw_intr_stat |= INT_RX_FULL;
             }
         } else if self.tx_fifo.len() < I2C_FIFO_DEPTH {
+            let b = (cmd & 0xFF) as u8;
             self.op_log.push_back(I2cOp::Write {
                 addr: slave as u8,
-                byte: (cmd & 0xFF) as u8,
+                byte: b,
             });
+            if let Some(r) = self.responder.as_mut() {
+                r.write_byte(slave as u8, b);
+            }
             // The byte leaves the FIFO as the controller clocks it out. Popping
             // the previous entry here, rather than clearing on STOP, is what lets
             // the SDK's `i2c_write_blocking` see TX-not-full before it sets the
@@ -344,6 +373,9 @@ impl I2cRegs {
 
         if (cmd & DATA_CMD_STOP) != 0 || !ack {
             self.op_log.push_back(I2cOp::Stop { addr: slave as u8 });
+            if let Some(r) = self.responder.as_mut() {
+                r.stop(slave as u8);
+            }
             self.raw_intr_stat |= INT_STOP_DET;
             self.activity = false;
             // DW_apb_i2c auto-clears the abort source register when the
