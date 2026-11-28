@@ -155,7 +155,7 @@ pub struct I2cRegs {
     /// Empty and unused unless something drains it.
     pub op_log: VecDeque<I2cOp>,
     /// Bus-owner answers. `None` keeps the historical NACK-everything behaviour.
-    pub responder: Option<Box<dyn I2cResponder>>,
+    pub responder: Option<Box<dyn I2cResponder + Send>>,
     /// When set, the model itself does not decide ACK/NAK: it records the op and
     /// proceeds as though the target ACKed. The bus owner answers by replaying
     /// against real devices, so a missing target surfaces as a NAK there rather

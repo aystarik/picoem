@@ -13541,7 +13541,6 @@ mod stage2_bus_coverage {
         let held_bases: &[(u32, u8)] = &[
             (crate::peripherals::uart::UART1_BASE, RESET_UART1),
             (crate::peripherals::spi::SPI1_BASE, RESET_SPI1),
-            (crate::peripherals::i2c::I2C1_BASE, RESET_I2C1),
         ];
         for (base, bit) in held_bases {
             assert!(bus.is_held_in_reset_base(*base), "base 0x{:08X}", base);
@@ -13553,6 +13552,10 @@ mod stage2_bus_coverage {
         }
         // A released peripheral reports false.
         assert!(!bus.is_held_in_reset_base(crate::peripherals::uart::UART0_BASE));
+        // Both hardware I2C controllers are released post-bootrom. Only I2C0 was,
+        // which meant `i2c_init(i2c1)` had every register write dropped silently.
+        assert!(!bus.is_held_in_reset_base(crate::peripherals::i2c::I2C0_BASE));
+        assert!(!bus.is_held_in_reset_base(crate::peripherals::i2c::I2C1_BASE));
         // An unmapped base returns false (None → false branch).
         assert!(!bus.is_held_in_reset_base(0x4FFF_F000));
     }

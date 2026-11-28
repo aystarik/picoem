@@ -243,7 +243,12 @@ pub const RESETS_POST_BOOTROM: u32 = {
         // released (pico-sdk `runtime_init_bootrom_reset` covers them).
         | (1u32 << RESET_UART0)
         | (1u32 << RESET_SPI0)
+        // Both hardware I2C controllers come out of reset at boot, matching
+        // `runtime_init_bootrom_reset` in the SDK. Releasing only I2C0 left I2C1
+        // held, so its register writes were dropped by the RESETS guard and
+        // `i2c_init(i2c1)` silently did nothing.
         | (1u32 << RESET_I2C0)
+        | (1u32 << RESET_I2C1)
         | (1u32 << RESET_ADC)
         | (1u32 << RESET_PWM)
         // Phase 3: DMA released post-bootrom.
