@@ -106,6 +106,25 @@ const STATUS_MST_ACTIVITY: u32 = 1 << 5;
 /// Extend later if a scenario needs a specific slave stub.
 pub const ALWAYS_ACK_ADDRS: &[u32] = &[];
 
+/// One transaction step the peripheral performed, for the bus owner to replay.
+///
+/// The peripheral cannot reach target devices in this model, and a sink callback
+/// would need a mutable borrow of the bus while the bus already owns this struct.
+/// Recording instead keeps ownership simple: `Board::tick` drains the log and
+/// drives the same device models the PIO path uses, so both transports reach
+/// identical state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum I2cOp {
+    /// Address phase. `read` selects addr+R from addr+W.
+    Address { addr: u8, read: bool },
+    /// Master wrote one byte.
+    Write { addr: u8, byte: u8 },
+    /// Master wants one byte back.
+    Read { addr: u8 },
+    /// STOP or repeated START.
+    Stop { addr: u8 },
+}
+
 /// DW_apb_i2c FIFO depth.
 pub const I2C_FIFO_DEPTH: usize = 16;
 
@@ -116,6 +135,9 @@ const ABRT_7B_ADDR_NOACK: u32 = 1 << 0;
 const ABRT_10ADDR1_NOACK: u32 = 1 << 2;
 
 pub struct I2cRegs {
+    /// Transactions performed, for the bus owner to replay against real devices.
+    /// Empty and unused unless something drains it.
+    pub op_log: VecDeque<I2cOp>,
     con: u32,
     tar: u32,
     sar: u32,
@@ -145,6 +167,7 @@ impl I2cRegs {
     /// the peripheral's DREQ indices into the DMA matrix.
     pub fn new(nvic_irq: u32, dreq_tx: u8, dreq_rx: u8) -> Self {
         Self {
+            op_log: VecDeque::new(),
             // DW reset value: master mode, 7-bit, fast, slave disabled,
             // restart enabled.
             con: IC_CON_MASTER_MODE
@@ -251,8 +274,16 @@ impl I2cRegs {
         self.raw_intr_stat |= INT_ACTIVITY | INT_START_DET;
         let slave = self.tar & 0x3FF;
         let ten_bit = (self.con & IC_CON_10BIT_ADDR_MASTER) != 0;
-        let ack = !ten_bit && ALWAYS_ACK_ADDRS.contains(&slave);
         let is_read = (cmd & DATA_CMD_READ) != 0;
+
+        // Record what the controller did. The bus owner replays it against real
+        // device models; without a drainer these are simply dropped, which keeps
+        // the historical NACK-everything behaviour for the corpus scenarios.
+        self.op_log.push_back(I2cOp::Address {
+            addr: slave as u8,
+            read: is_read,
+        });
+        let ack = !ten_bit && ALWAYS_ACK_ADDRS.contains(&slave);
 
         if !ack {
             self.raw_intr_stat |= INT_TX_ABRT;
@@ -264,12 +295,17 @@ impl I2cRegs {
             self.tx_fifo.clear();
         } else if is_read {
             if self.rx_fifo.len() < I2C_FIFO_DEPTH {
+                self.op_log.push_back(I2cOp::Read { addr: slave as u8 });
                 self.rx_fifo.push_back(0xFF);
             }
             if self.rx_fifo.len() > (self.rx_tl as usize) {
                 self.raw_intr_stat |= INT_RX_FULL;
             }
         } else if self.tx_fifo.len() < I2C_FIFO_DEPTH {
+            self.op_log.push_back(I2cOp::Write {
+                addr: slave as u8,
+                byte: (cmd & 0xFF) as u8,
+            });
             self.tx_fifo.push_back(cmd & 0xFF);
             if self.tx_fifo.len() <= self.tx_tl as usize {
                 self.raw_intr_stat |= INT_TX_EMPTY;
@@ -277,6 +313,7 @@ impl I2cRegs {
         }
 
         if (cmd & DATA_CMD_STOP) != 0 || !ack {
+            self.op_log.push_back(I2cOp::Stop { addr: slave as u8 });
             self.raw_intr_stat |= INT_STOP_DET;
             self.activity = false;
             // DW_apb_i2c auto-clears the abort source register when the

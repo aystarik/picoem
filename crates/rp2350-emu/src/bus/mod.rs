@@ -335,7 +335,7 @@ pub struct Bus {
     /// SPI0/1 — PL022-derived SPIs at `0x4008_0000` / `0x4008_4000`.
     pub(crate) spi: [SpiRegs; 2],
     /// I2C0/1 — DesignWare DW_apb_i2c at `0x4009_0000` / `0x4009_4000`.
-    pub(crate) i2c: [I2cRegs; 2],
+    pub i2c: [I2cRegs; 2],
     /// ADC — single instance at `0x400A_0000`.
     pub(crate) adc: AdcRegs,
     /// PWM — 12-slice block at `0x4005_0000`.
