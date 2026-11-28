@@ -333,6 +333,12 @@ impl I2cRegs {
         }
 
         if (cmd & DATA_CMD_STOP) != 0 || !ack {
+            // The controller shifts the TX FIFO out onto the bus; here the
+            // transaction completes instantly, so drain it. Without this the FIFO
+            // stays full, IC_STATUS.TFNF never re-asserts, and the SDK's
+            // `i2c_write_blocking` spins forever on the next byte -- which is
+            // exactly where the OOB read hung.
+            self.tx_fifo.clear();
             self.op_log.push_back(I2cOp::Stop { addr: slave as u8 });
             self.raw_intr_stat |= INT_STOP_DET;
             self.activity = false;
