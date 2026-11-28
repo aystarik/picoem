@@ -314,8 +314,13 @@ impl I2cRegs {
             }
             self.tx_fifo.clear();
         } else if is_read {
-            if self.rx_fifo.len() < I2C_FIFO_DEPTH {
-                self.op_log.push_back(I2cOp::Read { addr: slave as u8 });
+            self.op_log.push_back(I2cOp::Read { addr: slave as u8 });
+            // Do NOT push a placeholder when the owner is going to supply the real
+            // byte. A visible placeholder loses the race: the CPU pops it before
+            // the replay runs, so the firmware sees 0xFF instead of the register.
+            // Leaving the FIFO empty makes `rxflr` read 0, so `i2c_read_blocking`
+            // keeps polling until `push_rx` delivers the actual value.
+            if !self.defer_to_owner && self.rx_fifo.len() < I2C_FIFO_DEPTH {
                 self.rx_fifo.push_back(0xFF);
             }
             if self.rx_fifo.len() > (self.rx_tl as usize) {
