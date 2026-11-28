@@ -1297,19 +1297,26 @@ impl Emulator {
         //
         // `io_bank0` is a field of `bus`, so the IRQ line cannot be driven from
         // inside this borrow. Record the level and let the caller apply it.
-        {
-            let levels = (self.bus.gpio_in.load(Ordering::Relaxed) as u64)
-                | ((self.bus.gpio_in_hi.load(Ordering::Relaxed) as u64) << 32);
-            self.bus.io_bank0.sample_interrupts(levels);
-            self.bus.io_bank0_irq_asserted = self.bus.io_bank0.proc0_irq_asserted();
-        }
-
+        // Merge the external-in override BEFORE sampling interrupts.
+        //
+        // The override is how a testbench drives a pin from outside the pad ring --
+        // the OOB expander's INT line, for instance. Sampling first meant an edge
+        // introduced that way was never seen by `io_bank0`, so the GPIO interrupt
+        // never fired even though the pin read correctly. Levels the software sees
+        // and levels the interrupt logic sees must be the same values.
         let ext_mask_hi = self.bus.gpio_external_mask_hi;
         let ext_val_hi = self.bus.gpio_external_in_hi.load(Ordering::Relaxed);
         self.bus.gpio_in_hi.store(
             (out_hi & !ext_mask_hi) | (ext_val_hi & ext_mask_hi),
             Ordering::Relaxed,
         );
+
+        {
+            let levels = (self.bus.gpio_in.load(Ordering::Relaxed) as u64)
+                | ((self.bus.gpio_in_hi.load(Ordering::Relaxed) as u64) << 32);
+            self.bus.io_bank0.sample_interrupts(levels);
+            self.bus.io_bank0_irq_asserted = self.bus.io_bank0.proc0_irq_asserted();
+        }
     }
 
     /// Read a GPIO pin from the merged pin state. Debug-only: asserts
