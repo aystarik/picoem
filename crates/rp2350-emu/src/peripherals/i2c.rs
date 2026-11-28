@@ -138,6 +138,11 @@ pub struct I2cRegs {
     /// Transactions performed, for the bus owner to replay against real devices.
     /// Empty and unused unless something drains it.
     pub op_log: VecDeque<I2cOp>,
+    /// When set, the model itself does not decide ACK/NAK: it records the op and
+    /// proceeds as though the target ACKed. The bus owner answers by replaying
+    /// against real devices, so a missing target surfaces as a NAK there rather
+    /// than being guessed at here.
+    pub defer_to_owner: bool,
     con: u32,
     tar: u32,
     sar: u32,
@@ -168,6 +173,7 @@ impl I2cRegs {
     pub fn new(nvic_irq: u32, dreq_tx: u8, dreq_rx: u8) -> Self {
         Self {
             op_log: VecDeque::new(),
+            defer_to_owner: false,
             // DW reset value: master mode, 7-bit, fast, slave disabled,
             // restart enabled.
             con: IC_CON_MASTER_MODE
@@ -283,7 +289,11 @@ impl I2cRegs {
             addr: slave as u8,
             read: is_read,
         });
-        let ack = !ten_bit && ALWAYS_ACK_ADDRS.contains(&slave);
+        let ack = if self.defer_to_owner {
+            !ten_bit
+        } else {
+            !ten_bit && ALWAYS_ACK_ADDRS.contains(&slave)
+        };
 
         if !ack {
             self.raw_intr_stat |= INT_TX_ABRT;
