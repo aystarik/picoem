@@ -27,8 +27,13 @@ use crate::irq::IRQ_I2C0_IRQ;
 
 /// I2C0 base (RP2350 datasheet §12.3).
 pub const I2C0_BASE: u32 = 0x4009_0000;
-/// I2C1 base (RP2350 datasheet §12.3, 4 KB stride).
-pub const I2C1_BASE: u32 = 0x4009_4000;
+/// I2C1 base.
+///
+/// Datasheet and pico-sdk both put I2C1 at 0x4009_8000, not the 0x4009_4000 that
+/// a 4 KB stride would suggest -- the two controllers are 32 KB apart. Getting
+/// this wrong meant every write the SDK made to I2C1 landed in unmapped space, so
+/// `i2c_init(i2c1)` silently did nothing.
+pub const I2C1_BASE: u32 = 0x4009_8000;
 
 pub const IC_CON: u32 = 0x00;
 pub const IC_TAR: u32 = 0x04;
