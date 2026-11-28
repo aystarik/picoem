@@ -271,6 +271,16 @@ impl I2cRegs {
         }
     }
 
+    /// Hand a real target byte to the master, replacing the placeholder the
+    /// peripheral pushed when it deferred the read to the bus owner.
+    pub fn push_rx(&mut self, byte: u8) {
+        if let Some(back) = self.rx_fifo.back_mut() {
+            *back = byte as u32;
+        } else if self.rx_fifo.len() < I2C_FIFO_DEPTH {
+            self.rx_fifo.push_back(byte as u32);
+        }
+    }
+
     /// Apply the "wrote to IC_DATA_CMD while EN=1" side effect.
     fn simulate_transaction(&mut self, cmd: u32, irqs: &mut u64) {
         if !self.is_enabled() {
