@@ -62,12 +62,19 @@ const CH_TRANS_COUNT: u32 = 0x08;
 const CH_CTRL_TRIG: u32 = 0x0C;
 const CH_AL1_CTRL: u32 = 0x10;
 const CH_AL1_READ_ADDR: u32 = 0x14;
-const CH_AL1_WRITE_ADDR_TRIG: u32 = 0x18;
-const CH_AL1_TRANS_COUNT: u32 = 0x1C;
+// Aliases, in the order pico-sdk's `dma_channel_hw_t` declares them. Only four of
+// the twelve aliases trigger a transfer, and they are NOT the ones this file
+// previously named `*_TRIG`: silicon puts `al1_transfer_count_trig` at 0x1C,
+// `al2_write_addr_trig` at 0x2C and `al3_read_addr_trig` at 0x3C. Having `0x18` and
+// `0x24` trigger instead meant `dma_channel_set_trans_count(ch, n, true)` -- which
+// writes `al1_transfer_count_trig` -- never started the channel, so every DMA
+// transfer armed and then sat idle with BUSY=0 while the PIO stalled with TXSTALL.
+const CH_AL1_WRITE_ADDR: u32 = 0x18;
+const CH_AL1_TRANS_COUNT_TRIG: u32 = 0x1C;
 const CH_AL2_CTRL: u32 = 0x20;
-const CH_AL2_TRANS_COUNT_TRIG: u32 = 0x24;
+const CH_AL2_TRANS_COUNT: u32 = 0x24;
 const CH_AL2_READ_ADDR: u32 = 0x28;
-const CH_AL2_WRITE_ADDR: u32 = 0x2C;
+const CH_AL2_WRITE_ADDR_TRIG: u32 = 0x2C;
 const CH_AL3_CTRL: u32 = 0x30;
 const CH_AL3_WRITE_ADDR: u32 = 0x34;
 const CH_AL3_TRANS_COUNT: u32 = 0x38;
@@ -613,10 +620,10 @@ impl Dma {
             CH_READ_ADDR | CH_AL1_READ_ADDR | CH_AL2_READ_ADDR | CH_AL3_READ_ADDR_TRIG => {
                 ch.read_addr
             }
-            CH_WRITE_ADDR | CH_AL1_WRITE_ADDR_TRIG | CH_AL2_WRITE_ADDR | CH_AL3_WRITE_ADDR => {
+            CH_WRITE_ADDR | CH_AL1_WRITE_ADDR | CH_AL2_WRITE_ADDR_TRIG | CH_AL3_WRITE_ADDR => {
                 ch.write_addr
             }
-            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT | CH_AL2_TRANS_COUNT_TRIG | CH_AL3_TRANS_COUNT => {
+            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT_TRIG | CH_AL2_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
                 ch.trans_count
             }
             CH_CTRL_TRIG | CH_AL1_CTRL | CH_AL2_CTRL | CH_AL3_CTRL => ctrl_image,
@@ -635,21 +642,21 @@ impl Dma {
                 self.channels[ch_idx].read_addr = new;
                 self.trigger_channel(ch_idx);
             }
-            CH_WRITE_ADDR | CH_AL2_WRITE_ADDR | CH_AL3_WRITE_ADDR => {
+            CH_WRITE_ADDR | CH_AL1_WRITE_ADDR | CH_AL3_WRITE_ADDR => {
                 let new = apply_alias(self.channels[ch_idx].write_addr, value, alias);
                 self.channels[ch_idx].write_addr = new;
             }
-            CH_AL1_WRITE_ADDR_TRIG => {
+            CH_AL2_WRITE_ADDR_TRIG => {
                 let new = apply_alias(self.channels[ch_idx].write_addr, value, alias);
                 self.channels[ch_idx].write_addr = new;
                 self.trigger_channel(ch_idx);
             }
-            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
+            CH_TRANS_COUNT | CH_AL2_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
                 let new = apply_alias(self.channels[ch_idx].trans_count, value, alias);
                 self.channels[ch_idx].trans_count = new;
                 self.channels[ch_idx].trans_count_reload = new;
             }
-            CH_AL2_TRANS_COUNT_TRIG => {
+            CH_AL1_TRANS_COUNT_TRIG => {
                 let new = apply_alias(self.channels[ch_idx].trans_count, value, alias);
                 self.channels[ch_idx].trans_count = new;
                 self.channels[ch_idx].trans_count_reload = new;

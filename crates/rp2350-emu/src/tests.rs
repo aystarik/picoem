@@ -20557,11 +20557,12 @@ mod stage7_dma_coverage {
         release_dma(&mut bus);
         bus.write32(DMA_BASE, 0x2000_0200, 0);
         bus.write32(DMA_BASE + 0x04, 0x2000_0300, 0);
-        bus.write32(DMA_BASE + 0x2C, 0x2000_0300, 0); // AL2_WRITE_ADDR
+        bus.write32(DMA_BASE + 0x2C, 0x2000_0300, 0); // AL2_WRITE_ADDR_TRIG
         // EN=1, DATA_SIZE=2, INCR_READ=1, INCR_WRITE=1, TREQ=63.
         bus.write32(DMA_BASE + 0x30, 0x007E_0059, 0); // AL3_CTRL (won't trigger)
-        // AL2_TRANS_COUNT_TRIG (0x24) triggers.
-        bus.write32(DMA_BASE + 0x24, 1, 0);
+        // AL1_TRANS_COUNT_TRIG (0x1C) is the counting trigger on RP2350; 0x24 is
+        // the plain AL2_TRANS_COUNT alias and does not start a transfer.
+        bus.write32(DMA_BASE + 0x1C, 1, 0);
         let r = bus.read32(DMA_BASE + 0x0C, 0);
         assert_ne!(r & (1 << 26), 0, "BUSY after AL2 trigger");
     }
@@ -20581,14 +20582,21 @@ mod stage7_dma_coverage {
 
     #[test]
     fn al1_write_addr_trig_triggers() {
+        // RP2350 alias map (pico-sdk `dma_channel_hw_t`): 0x18 is `al1_write_addr`
+        // and does NOT trigger; the triggering alias is `al2_write_addr_trig` at
+        // 0x2C. This test previously fired on 0x18, encoding an emulator-only
+        // mapping that no SDK caller uses.
         let mut bus = Bus::new();
         release_dma(&mut bus);
         bus.write32(DMA_BASE, 0x2000_0200, 0);
         bus.write32(DMA_BASE + 0x08, 1, 0);
         bus.write32(DMA_BASE + 0x10, 0x007E_0059, 0);
-        bus.write32(DMA_BASE + 0x18, 0x2000_0300, 0); // AL1_WRITE_ADDR_TRIG
+        bus.write32(DMA_BASE + 0x18, 0x2000_0300, 0); // AL1_WRITE_ADDR (no trigger)
         let r = bus.read32(DMA_BASE + 0x0C, 0);
-        assert_ne!(r & (1 << 26), 0);
+        assert_eq!(r & (1 << 26), 0, "al1_write_addr must not trigger");
+        bus.write32(DMA_BASE + 0x2C, 0x2000_0300, 0); // AL2_WRITE_ADDR_TRIG
+        let r = bus.read32(DMA_BASE + 0x0C, 0);
+        assert_ne!(r & (1 << 26), 0, "al2_write_addr_trig must trigger");
     }
 
     #[test]
